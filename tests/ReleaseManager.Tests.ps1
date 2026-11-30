@@ -24,6 +24,8 @@ BeforeAll {
     Import-Module (Join-Path -Path $srcDir -ChildPath "GitHubApi.psm1") -Force
     Import-Module (Join-Path -Path $srcDir -ChildPath "RepoPublisher.psm1") -Force
     Import-Module (Join-Path -Path $srcDir -ChildPath "SourceRewriter.psm1") -Force
+    Import-Module (Join-Path -Path $srcDir -ChildPath "ReleaseVersioning.psm1") -Force
+    Import-Module (Join-Path -Path $srcDir -ChildPath "ModuleDocs.psm1") -Force
 
     $script:SourceMonorepo = if ($env:CFLZ_SOURCE_ROOT) { $env:CFLZ_SOURCE_ROOT } else {
         Join-Path -Path (Split-Path -Path $repoRoot -Parent) -ChildPath "CloudflareLandingZone"
@@ -1196,6 +1198,29 @@ Describe "Release Plan Generation (Dry Run)" {
             }
         }
 
+        It "Should refuse a public run that includes the management repository, before anything else" {
+            { & $script:ScriptPath -TargetOwner "test-org" -SourceRoot $script:planFixture -Visibility public 6>$null 3>$null } |
+                Should -Throw -ExpectedMessage "*Refusing to make 'cflz-management' public*"
+
+            # Modules alone get past the guard, and stop only for want of a token.
+            { & $script:ScriptPath -TargetOwner "test-org" -SourceRoot $script:planFixture -Visibility public -OnlyModules 6>$null 3>$null } |
+                Should -Throw -ExpectedMessage "*Personal Access Token is required*"
+            { & $script:ScriptPath -TargetOwner "test-org" -SourceRoot $script:planFixture -Visibility public -AllowPublicDeployment 6>$null 3>$null } |
+                Should -Throw -ExpectedMessage "*Personal Access Token is required*"
+        }
+
+        It "Should reject an unknown ModuleBump from a configuration file" {
+            $cfg = Join-Path ([System.IO.Path]::GetTempPath()) "cflz-test-bump-$([guid]::NewGuid()).json"
+            try {
+                Set-Content -Path $cfg -Value '{ "ModuleBump": "huge" }'
+                { & $script:ScriptPath -TargetOwner "test-org" -WhatIf -SourceRoot $script:planFixture -ConfigFile $cfg 6>$null } |
+                    Should -Throw -ExpectedMessage "*ModuleBump must be*"
+            }
+            finally {
+                Remove-Item -Path $cfg -Force -ErrorAction SilentlyContinue
+            }
+        }
+
         It "Should plan the real upstream checkout with one repository per module plus management" -Skip:$script:NoSourceMonorepo {
             $plan = @(& $script:ScriptPath -TargetOwner "test-org" -WhatIf -SourceRoot $script:SourceMonorepo 6>$null)
             $moduleCount = @(Get-ChildItem -Path (Join-Path $script:SourceMonorepo "modules") -Directory | Where-Object { $_.Name -notlike ".*" }).Count
@@ -1203,6 +1228,386 @@ Describe "Release Plan Generation (Dry Run)" {
             $plan.Count | Should -Be ($moduleCount + 1)
             @($plan | Where-Object { $_.ComponentType -eq "Module" }).Count | Should -Be $moduleCount
             $plan[-1].RepoName | Should -Be "cflz-management"
+        }
+    }
+}
+
+Describe "Module Release Versioning" {
+    BeforeAll {
+        function New-SourceRepo {
+            param([string]$Root)
+            $repo = Join-Path -Path $Root -ChildPath "source"
+            New-Item -Path $repo -ItemType Directory -Force | Out-Null
+            Invoke-GitCommand -WorkingDirectory $repo -Arguments @("init", "-b", "main") | Out-Null
+            Invoke-GitCommand -WorkingDirectory $repo -Arguments @("config", "user.email", "test@localhost") | Out-Null
+            Invoke-GitCommand -WorkingDirectory $repo -Arguments @("config", "user.name", "Test") | Out-Null
+            return $repo
+        }
+
+        function Add-SourceCommit {
+            param([string]$Repo, [string]$RelativePath, [string]$Content, [string]$Message)
+            Set-TestFile $Repo $RelativePath $Content
+            Invoke-GitCommand -WorkingDirectory $Repo -Arguments @("add", "-A") | Out-Null
+            Invoke-GitCommand -WorkingDirectory $Repo -Arguments @("commit", "-m", $Message) | Out-Null
+            return (Invoke-GitCommand -WorkingDirectory $Repo -Arguments @("rev-parse", "HEAD")).Output
+        }
+
+        $script:NextVersionScript = Join-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -ChildPath "templates\module\.github\scripts\next-version.sh"
+    }
+
+    Context "Get-ReleaseBumpKeyword" {
+        It "Should return the highest keyword present" {
+            Get-ReleaseBumpKeyword -Messages "fix: a #patch`nfeat: b #minor" | Should -Be "minor"
+            Get-ReleaseBumpKeyword -Messages "fix: a #patch`n`nfeat!: b`n`nBody #MAJOR" | Should -Be "major"
+            Get-ReleaseBumpKeyword -Messages "fix: a #patch" | Should -Be "patch"
+        }
+
+        It "Should only match a standalone keyword, as next-version.sh does" {
+            Get-ReleaseBumpKeyword -Messages "the #majority of cases" | Should -BeNullOrEmpty
+            Get-ReleaseBumpKeyword -Messages "see PR #minor-fix" | Should -BeNullOrEmpty
+            Get-ReleaseBumpKeyword -Messages "##major" | Should -BeNullOrEmpty
+            Get-ReleaseBumpKeyword -Messages "(#major)" | Should -Be "major"
+            Get-ReleaseBumpKeyword -Messages "" | Should -BeNullOrEmpty
+        }
+
+        It "Should leave no keyword behind once neutralised" {
+            $text = Remove-ReleaseBumpKeyword -Text "feat!: drop input #major, follow-up #minor #patch"
+            $text | Should -Be "feat!: drop input [major], follow-up [minor] [patch]"
+            Get-ReleaseBumpKeyword -Messages $text | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "Commit message and marker" {
+        It "Should put the computed keyword on the subject only, list neutralised subjects, and record the marker" {
+            $sha = "0123456789abcdef0123456789abcdef01234567"
+            $msg = New-ModuleReleaseCommitMessage -Subject "Update release" -Bump "minor" -Subjects @("feat: x #minor", "fix: y #patch") -UpstreamCommit $sha
+
+            ($msg -split "`n")[0] | Should -Be "Update release #minor"
+            $msg | Should -Match "(?m)^- feat: x \[minor\]$"
+            Get-ReleaseBumpKeyword -Messages $msg | Should -Be "minor"
+            Get-UpstreamCommitMarker -CommitMessage $msg | Should -Be $sha
+        }
+
+        It "Should let a forced bump lower what the upstream subjects say" {
+            $msg = New-ModuleReleaseCommitMessage -Subject "Update release #major" -Bump "patch" -Subjects @("feat!: x #major")
+            Get-ReleaseBumpKeyword -Messages $msg | Should -Be "patch"
+        }
+
+        It "Should carry no keyword when there is no bump" {
+            $msg = New-ModuleReleaseCommitMessage -Subject "Initial release" -Bump $null -UpstreamCommit ("a" * 40)
+            Get-ReleaseBumpKeyword -Messages $msg | Should -BeNullOrEmpty
+            $msg | Should -Be ("Initial release`n`nUpstream-Commit: " + ("a" * 40))
+        }
+
+        It "Should read the last marker and ignore malformed ones" {
+            Get-UpstreamCommitMarker -CommitMessage "x`n`nUpstream-Commit: $('b' * 40)`nUpstream-Commit: $('c' * 40)" | Should -Be ("c" * 40)
+            Get-UpstreamCommitMarker -CommitMessage "Upstream-Commit: abc" | Should -BeNullOrEmpty
+            Get-UpstreamCommitMarker -CommitMessage $null | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "Get-NextReleaseVersion" {
+        It "Should follow next-version.sh arithmetic" {
+            Get-NextReleaseVersion -LatestTag $null -Bump "major" | Should -Be "v1.0.0"
+            Get-NextReleaseVersion -LatestTag "v1.2.3" -Bump $null | Should -Be "v1.2.4"
+            Get-NextReleaseVersion -LatestTag "v1.2.3" -Bump "patch" | Should -Be "v1.2.4"
+            Get-NextReleaseVersion -LatestTag "v1.2.3" -Bump "minor" | Should -Be "v1.3.0"
+            Get-NextReleaseVersion -LatestTag "v1.2.3" -Bump "major" | Should -Be "v2.0.0"
+        }
+    }
+
+    Context "Get-ModuleUpstreamChange" {
+        It "Should collect only the commits that touched the module since the marker" {
+            $testRoot = New-TestWorkspace
+            try {
+                $repo = New-SourceRepo -Root $testRoot
+                $base = Add-SourceCommit $repo "modules/a/main.tf" "# a1" "chore: start"
+                Add-SourceCommit $repo "modules/a/main.tf" "# a2" "feat: add input #minor" | Out-Null
+                Add-SourceCommit $repo "modules/b/main.tf" "# b1" "feat!: break b #major" | Out-Null
+                $head = Add-SourceCommit $repo "modules/a/main.tf" "# a3" "fix: tidy"
+
+                $change = Get-ModuleUpstreamChange -ModuleDirectory (Join-Path $repo "modules/a") -SinceCommit $base
+
+                $change.Available | Should -Be $true
+                $change.Bump | Should -Be "minor"
+                $change.HeadCommit | Should -Be $head
+                $change.Subjects | Should -Be @("fix: tidy", "feat: add input #minor")
+                $change.Dirty | Should -Be $false
+            }
+            finally {
+                if (Test-Path -Path $testRoot) { Remove-Item -Path $testRoot -Recurse -Force }
+            }
+        }
+
+        It "Should see a keyword on a commit inside a merged pull request" {
+            $testRoot = New-TestWorkspace
+            try {
+                $repo = New-SourceRepo -Root $testRoot
+                $base = Add-SourceCommit $repo "modules/a/main.tf" "# a1" "chore: start"
+                Invoke-GitCommand -WorkingDirectory $repo -Arguments @("switch", "-c", "feature") | Out-Null
+                Add-SourceCommit $repo "modules/a/main.tf" "# a2" "feat!: rename input #major" | Out-Null
+                Invoke-GitCommand -WorkingDirectory $repo -Arguments @("switch", "main") | Out-Null
+                Add-SourceCommit $repo "README.md" "main moved on" "docs: unrelated" | Out-Null
+                Invoke-GitCommand -WorkingDirectory $repo -Arguments @("merge", "--no-ff", "-m", "Merge pull request #1 from feature", "feature") | Out-Null
+
+                $change = Get-ModuleUpstreamChange -ModuleDirectory (Join-Path $repo "modules/a") -SinceCommit $base
+
+                $change.Bump | Should -Be "major"
+                $change.Subjects | Should -Be @("feat!: rename input #major")
+            }
+            finally {
+                if (Test-Path -Path $testRoot) { Remove-Item -Path $testRoot -Recurse -Force }
+            }
+        }
+
+        It "Should report why the range cannot be read, and still return the head commit" {
+            $testRoot = New-TestWorkspace
+            try {
+                $repo = New-SourceRepo -Root $testRoot
+                $head = Add-SourceCommit $repo "modules/a/main.tf" "# a1" "chore: start"
+                $moduleDir = Join-Path $repo "modules/a"
+
+                $noMarker = Get-ModuleUpstreamChange -ModuleDirectory $moduleDir -SinceCommit $null
+                $noMarker.Available | Should -Be $false
+                $noMarker.Reason | Should -Match "records no upstream commit"
+                $noMarker.HeadCommit | Should -Be $head
+
+                $unknown = Get-ModuleUpstreamChange -ModuleDirectory $moduleDir -SinceCommit ("d" * 40)
+                $unknown.Available | Should -Be $false
+                $unknown.Reason | Should -Match "not in the source's history"
+
+                Set-TestFile $repo "modules/a/main.tf" "# uncommitted"
+                (Get-ModuleUpstreamChange -ModuleDirectory $moduleDir -SinceCommit $head).Dirty | Should -Be $true
+
+                $plain = Join-Path $testRoot "plain"
+                New-Item -Path $plain -ItemType Directory -Force | Out-Null
+                $outside = Get-ModuleUpstreamChange -ModuleDirectory $plain -SinceCommit $head
+                $outside.Available | Should -Be $false
+                $outside.HeadCommit | Should -BeNullOrEmpty
+            }
+            finally {
+                if (Test-Path -Path $testRoot) { Remove-Item -Path $testRoot -Recurse -Force }
+            }
+        }
+    }
+
+    Context "Two releases to a local bare remote" {
+        It "Should make the module CI tag a major when an upstream commit since the last release says #major" -Skip:(-not (Get-Command -Name "bash" -ErrorAction SilentlyContinue)) {
+            $testRoot = New-TestWorkspace
+            try {
+                $repo = New-SourceRepo -Root $testRoot
+                Add-SourceCommit $repo "modules/a/main.tf" 'variable "x" {}' "chore: start" | Out-Null
+                $moduleDir = Join-Path $repo "modules/a"
+                $remote = Join-Path $testRoot "remote.git"
+                $staging = Join-Path $testRoot "staging"
+                Invoke-GitCommand -WorkingDirectory $testRoot -Arguments @("init", "--bare", "-b", "main", $remote) | Out-Null
+
+                $release = {
+                    if (Test-Path $staging) { Remove-Item -Path $staging -Recurse -Force }
+                    $state = Initialize-StagingRepository -StagingPath $staging -RemoteUrl $remote -AuthenticatedUrl $remote -DefaultBranch "main"
+                    Copy-SourceDataAsIs -SourceDirectory $moduleDir -DestinationDirectory $staging -ComponentType "Module" | Out-Null
+                    $published = if ($state.HistoryFetched) { Get-PublishedUpstreamCommit -StagingPath $staging } else { $null }
+                    $change = Get-ModuleUpstreamChange -ModuleDirectory $moduleDir -SinceCommit $published
+                    $msg = New-ModuleReleaseCommitMessage -Subject "Update release" -Bump $change.Bump -Subjects $change.Subjects -UpstreamCommit $change.HeadCommit
+                    Publish-LocalRepository -StagingPath $staging -RemoteUrl $remote -AuthenticatedPushUrl $remote -DefaultBranch "main" -CommitMessage $msg | Out-Null
+                }
+
+                & $release
+                # Stand in for the module CI's tag of the first release.
+                Invoke-GitCommand -WorkingDirectory $remote -Arguments @("tag", "v1.4.2", "main") | Out-Null
+
+                Add-SourceCommit $repo "modules/a/main.tf" 'variable "y" {}' "feat!: rename x to y #major" | Out-Null
+                Add-SourceCommit $repo "modules/a/main.tf" 'variable "y" { type = string }' "fix: type y #patch" | Out-Null
+                & $release
+
+                $clone = Join-Path $testRoot "ci"
+                Invoke-GitCommand -WorkingDirectory $testRoot -Arguments @("clone", $remote, $clone) | Out-Null
+                # LF, as a Linux runner checks it out; a Windows checkout may carry CRLF.
+                $body = (Get-Content -Path $script:NextVersionScript -Raw) -replace "`r`n", "`n"
+                [System.IO.File]::WriteAllText((Join-Path $clone "next-version.sh"), $body,[System.Text.UTF8Encoding]::new($false))
+                Push-Location $clone
+                try { $next = (& bash ./next-version.sh 2>$null | Select-Object -Last 1) } finally { Pop-Location }
+
+                $next | Should -Be "v2.0.0"
+            }
+            finally {
+                if (Test-Path -Path $testRoot) { Remove-Item -Path $testRoot -Recurse -Force }
+            }
+        }
+    }
+}
+
+Describe "Module Documentation" {
+    Context "Get-ModuleCatalogue" {
+        It "Should read only the module table" {
+            $testRoot = New-TestWorkspace
+            try {
+                Set-TestFile $testRoot "README.md" @"
+# modules
+
+## The modules
+
+| Module | Called by layer | Manages |
+|---|---|---|
+| ``zone_base`` | ``zones`` | One zone and its settings |
+| ``_TEMPLATE`` | - | The skeleton a new module is copied from |
+
+## How a module works
+
+| File | Holds |
+|---|---|
+| ``versions.tf`` | ``required_version`` and ``required_providers``. Nothing else. |
+"@
+                $catalogue = Get-ModuleCatalogue -ReadmePath (Join-Path $testRoot "README.md")
+
+                $catalogue.Keys.Count | Should -Be 2
+                $catalogue["zone_base"].Manages | Should -Be "One zone and its settings"
+                $catalogue["zone_base"].Layer | Should -Be "zones"
+                $catalogue.ContainsKey("versions.tf") | Should -Be $false
+                (Get-ModuleCatalogue -ReadmePath (Join-Path $testRoot "missing.md")).Count | Should -Be 0
+            }
+            finally {
+                if (Test-Path -Path $testRoot) { Remove-Item -Path $testRoot -Recurse -Force }
+            }
+        }
+
+        It "Should have a row for every real module" -Skip:$script:NoSourceMonorepo {
+            $catalogue = Get-ModuleCatalogue -ReadmePath (Join-Path $script:SourceMonorepo "modules/README.md")
+            $modules = @(Get-ChildItem -Path (Join-Path $script:SourceMonorepo "modules") -Directory | Where-Object { $_.Name -notlike ".*" })
+            @($modules | Where-Object { -not $catalogue.ContainsKey($_.Name) } | ForEach-Object { $_.Name }) | Should -BeNullOrEmpty
+        }
+    }
+
+    Context "Registry naming and description" {
+        It "Should derive the Registry address from a terraform-<provider>-<name> repository" {
+            Get-RegistryModuleAddress -Owner "CloudflareLandingZone" -RepoName "terraform-cloudflare-lz-zone-base" | Should -Be "CloudflareLandingZone/lz-zone-base/cloudflare"
+            Get-RegistryModuleAddress -Owner "o" -RepoName "acme-tf-zone-base" | Should -BeNullOrEmpty
+            Get-RegistryModuleAddress -Owner "o" -RepoName "terraform-cloudflare" | Should -BeNullOrEmpty
+        }
+
+        It "Should drop backticks and stay within GitHub's 350 characters" {
+            $d = Get-ModuleRepoDescription -ModuleName "waf" -Manages "One zone's ``http_request_firewall_custom`` entry point"
+            $d | Should -Be "One zone's http_request_firewall_custom entry point. Terraform module from the Cloudflare Landing Zone. Community project, not affiliated with Cloudflare, Inc."
+            (Get-ModuleRepoDescription -ModuleName "x" -Manages ("a" * 400)).Length | Should -BeLessOrEqual 350
+            Get-ModuleRepoDescription -ModuleName "x" -Manages $null | Should -Match "^x\. Terraform module"
+        }
+    }
+
+    Context "README generation" {
+        BeforeAll {
+            $script:docModule = New-TestWorkspace
+            Set-TestFile $script:docModule "versions.tf" @"
+terraform {
+  # 1.12 is the floor because of short-circuiting.
+  required_version = ">= 1.12.0"
+
+  required_providers {
+    cloudflare = {
+      source  = "cloudflare/cloudflare"
+      version = "~> 5.7"
+    }
+  }
+}
+"@
+            Set-TestFile $script:docModule "examples/basic/main.tf" @"
+provider "cloudflare" {}
+
+module "other" {
+  source = "./elsewhere"
+}
+
+module "zone_base" {
+  source = "../.."
+
+  account_id = "0123456789abcdef0123456789abcdef"
+  settings = {
+    brotli = "on"
+  }
+}
+"@
+        }
+
+        AfterAll {
+            Remove-Item -Path $script:docModule -Recurse -Force
+        }
+
+        It "Should read versions.tf constraints and ignore comments" {
+            $c = Get-ModuleVersionConstraint -ModuleDirectory $script:docModule
+            $c.Terraform | Should -Be ">= 1.12.0"
+            @($c.Providers).Count | Should -Be 1
+            $c.Providers[0].Source | Should -Be "cloudflare/cloudflare"
+            $c.Providers[0].Version | Should -Be "~> 5.7"
+        }
+
+        It "Should take the example block that calls the module itself and repoint it" {
+            $block = Get-ExampleModuleBlock -ExampleFile (Join-Path $script:docModule "examples/basic/main.tf")
+            $block[0] | Should -Be 'module "zone_base" {'
+            $block[-1] | Should -Be "}"
+
+            $usage = Get-ModuleExampleUsage -Block $block -Source "o/lz-zone-base/cloudflare" -Version "~> 1.0"
+            $usage | Should -Contain '  source  = "o/lz-zone-base/cloudflare"'
+            $usage | Should -Contain '  version = "~> 1.0"'
+            ($usage -join "`n") | Should -Not -Match '"\.\./\.\."'
+        }
+
+        It "Should show a public Registry repository with its address and a major constraint" {
+            $readme = New-ModuleReadmeContent -ModuleName "zone_base" -Owner "CloudflareLandingZone" -RepoName "terraform-cloudflare-lz-zone-base" `
+                -ModuleDirectory $script:docModule -Visibility "public" -NextVersion "v2.0.0" -Manages "One zone and its settings" -Layer "zones" `
+                -UpstreamUrl "https://github.com/itsharryshelton/CloudflareLandingZone.git"
+
+            $readme | Should -Match '(?m)^# terraform-cloudflare-lz-zone-base$'
+            $readme | Should -Match '(?m)^One zone and its settings\.$'
+            $readme | Should -Match 'source  = "CloudflareLandingZone/lz-zone-base/cloudflare"'
+            $readme | Should -Match 'version = "~> 2\.0"'
+            $readme | Should -Match '\| terraform \| `>= 1\.12\.0` \|'
+            $readme | Should -Match 'https://github\.com/itsharryshelton/CloudflareLandingZone/tree/main/modules/zone_base'
+            $readme | Should -Match 'not affiliated with'
+        }
+
+        It "Should show a private mirror with a git source, since a Registry address would not resolve" {
+            $readme = New-ModuleReadmeContent -ModuleName "zone_base" -Owner "acme" -RepoName "terraform-cloudflare-lz-zone-base" `
+                -ModuleDirectory $script:docModule -Visibility "private" -NextVersion "v1.0.0"
+
+            $readme | Should -Match 'source = "git::https://github\.com/acme/terraform-cloudflare-lz-zone-base\.git\?ref=vX\.Y\.Z"'
+            $readme | Should -Not -Match 'version = '
+        }
+
+        It "Should not change between releases of the same major" {
+            $common = @{ ModuleName = "zone_base"; Owner = "o"; RepoName = "terraform-cloudflare-lz-zone-base"; ModuleDirectory = $script:docModule; Visibility = "public" }
+            (New-ModuleReadmeContent @common -NextVersion "v1.0.1") | Should -BeExactly (New-ModuleReadmeContent @common -NextVersion "v1.7.0")
+        }
+
+        It "Should generate a Registry usage block from every real module's example" -Skip:$script:NoSourceMonorepo {
+            $modules = @(Get-ChildItem -Path (Join-Path $script:SourceMonorepo "modules") -Directory | Where-Object { $_.Name -notlike ".*" -and $_.Name -ne "_TEMPLATE" })
+            foreach ($m in $modules) {
+                $repo = Expand-RepoNameTemplate -Template "terraform-cloudflare-lz-{module}" -ModuleName $m.Name
+                $address = Get-RegistryModuleAddress -Owner "CloudflareLandingZone" -RepoName $repo
+                $readme = New-ModuleReadmeContent -ModuleName $m.Name -Owner "CloudflareLandingZone" -RepoName $repo -ModuleDirectory $m.FullName -Visibility "public" -NextVersion "v1.0.0"
+                $readme | Should -Match ([regex]::Escape("source  = `"$address`"")) -Because "$($m.Name) needs an examples/basic module block calling ../.."
+                $readme | Should -Match '\| cloudflare/cloudflare \|' -Because "$($m.Name) declares the cloudflare provider"
+            }
+        }
+    }
+
+    Context "Copy-SourceRootFile" {
+        It "Should copy what the release lacks, keep what it ships, and report what the source lacks" {
+            $testRoot = New-TestWorkspace
+            try {
+                $src = Join-Path $testRoot "src"
+                $dst = Join-Path $testRoot "dst"
+                Set-TestFile $src "LICENSE" "Apache"
+                Set-TestFile $dst "NOTICE" "module's own notice"
+
+                $res = Copy-SourceRootFile -SourceRoot $src -FileNames @("LICENSE", "NOTICE", "COPYING") -DestinationDirectory $dst
+
+                $res.Files | Should -Be @("LICENSE")
+                $res.KeptFromSource | Should -Be @("NOTICE")
+                $res.Missing | Should -Be @("COPYING")
+                Get-Content (Join-Path $dst "NOTICE") | Should -Be "module's own notice"
+            }
+            finally {
+                if (Test-Path -Path $testRoot) { Remove-Item -Path $testRoot -Recurse -Force }
+            }
         }
     }
 }

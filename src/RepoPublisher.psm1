@@ -330,6 +330,51 @@ function Copy-ComponentScaffold {
     }
 }
 
+function Copy-SourceRootFile {
+    <#
+    .SYNOPSIS
+        Copies named files from the source root into a staged release, unless the release already has them.
+    .DESCRIPTION
+        A module repository is cut from 'modules/<name>' alone, so the upstream LICENSE and
+        NOTICE at the source root never reach it. Apache 2.0 requires both to travel with a
+        redistribution, and without a licence file a public repository is all rights reserved.
+        A file the module ships itself wins, as with the scaffolds.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$FileNames,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationDirectory
+    )
+
+    $added = @()
+    $kept = @()
+    $missing = @()
+
+    foreach ($name in $FileNames) {
+        $sourcePath = Join-Path -Path $SourceRoot -ChildPath $name
+        $destPath = Join-Path -Path $DestinationDirectory -ChildPath $name
+
+        if (Test-Path -Path $destPath) { $kept += $name; continue }
+        if (-not (Test-Path -Path $sourcePath -PathType Leaf)) { $missing += $name; continue }
+
+        Copy-Item -Path $sourcePath -Destination $destPath -Force
+        $added += $name
+    }
+
+    return [PSCustomObject]@{
+        FileCount      = $added.Count
+        Files          = $added
+        KeptFromSource = $kept
+        Missing        = $missing
+    }
+}
+
 function Protect-GitOutput {
     <#
     .SYNOPSIS
@@ -620,7 +665,7 @@ function Sync-UpstreamSource {
         Clones the upstream Cloudflare Landing Zone repository so that a release is cut from the
         authoritative published source rather than from a possibly stale local working tree.
     .DESCRIPTION
-        A shallow clone of the requested ref is taken into a scratch workspace. Any pre-existing
+        A blobless partial clone of the requested ref is taken into a scratch workspace. Any pre-existing
         workspace is removed first so that each run starts from a clean, reproducible checkout.
     #>
     [CmdletBinding()]
@@ -651,7 +696,10 @@ function Sync-UpstreamSource {
         New-Item -Path $parentPath -ItemType Directory -Force | Out-Null
     }
 
-    $cloneRes = Invoke-GitCommand -WorkingDirectory $parentPath -Arguments @("clone", "--depth", "1", "--branch", $Ref, $cloneUrl, $DestinationPath)
+    # Full history, but blobs only for the checked-out tree. A module release reads the upstream
+    # commits since its previous release to carry their #major / #minor keywords across, which a
+    # shallow clone cannot answer. A server without partial clone support sends a full clone.
+    $cloneRes = Invoke-GitCommand -WorkingDirectory $parentPath -Arguments @("clone", "--filter=blob:none", "--branch", $Ref, $cloneUrl, $DestinationPath)
     if ($cloneRes.ExitCode -ne 0) {
         throw [System.InvalidOperationException]::new("Unable to clone upstream source '$RepositoryUrl' at ref '$($Ref)': $($cloneRes.Error)")
     }
@@ -925,6 +973,7 @@ function Publish-LocalRepository {
 Export-ModuleMember -Function @(
     "Copy-SourceDataAsIs",
     "Copy-ComponentScaffold",
+    "Copy-SourceRootFile",
     "Sync-UpstreamSource",
     "Get-ComponentReleaseAction",
     "Initialize-StagingRepository",

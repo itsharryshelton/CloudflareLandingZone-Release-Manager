@@ -42,6 +42,9 @@ function Get-ReleaseDefaultConfig {
         StagingDirectory    = $defaultStaging
         InitialCommitMsg    = "Initial release of Cloudflare Landing Zone component"
         UpdateCommitMsg     = "Update Cloudflare Landing Zone component release"
+        # 'Auto' carries the highest #major / #minor / #patch from the upstream commits since a
+        # module's previous release onto its release commit. A fixed value forces that bump.
+        ModuleBump          = "Auto"
         IncludeModules      = @("All")
         ExcludeModules      = @()
         CleanStagingOnExit  = $true
@@ -171,6 +174,7 @@ function Export-ReleaseConfigFile {
         StagingDirectory   = $Config.StagingDirectory
         InitialCommitMsg   = $Config.InitialCommitMsg
         UpdateCommitMsg    = $Config.UpdateCommitMsg
+        ModuleBump         = $Config.ModuleBump
         IncludeModules     = $Config.IncludeModules
         ExcludeModules     = $Config.ExcludeModules
         CleanStagingOnExit = $Config.CleanStagingOnExit

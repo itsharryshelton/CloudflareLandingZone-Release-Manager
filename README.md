@@ -11,7 +11,8 @@ This tool automates the provisioning of private GitHub repositories and clean sy
 ## Key Features
 
 - Automatically creates private GitHub repositories under any specified GitHub Organisation or User account via the GitHub REST API.
-- Upstream Sourcing with `-UseUpstreamSource`, the release is cut from a fresh shallow clone of `https://github.com/itsharryshelton/CloudflareLandingZone`
+- Upstream Sourcing with `-UseUpstreamSource`, the release is cut from a fresh clone of `https://github.com/itsharryshelton/CloudflareLandingZone` (blobless, so the history is there to [carry version keywords](#version-keywords) but file contents are fetched for the checked-out tree only)
+- Module repositories are ready for the Terraform Registry: each gets the upstream `LICENSE` and `NOTICE`, a generated `README.md` and a descriptive repository description. See [Publishing to the Terraform Registry](#publishing-to-the-terraform-registry).
 - The management repository ships with the upstream pipelines and keeps `deployment/` at the path they expect, and its layers are repointed at the published module repositories, pinned to a tag. See [Management Repository](#management-repository).
 - A release cut from a local checkout publishes Git-tracked files only, so untracked local files (agent settings, scratch notes, an operator's `local.auto.tfvars`) never reach a published repository.
 - The monorepo `.gitignore` negates paths such as `deployment/accounts/*/*.tfvars`. Those negations stop matching once `deployment` becomes its own repository root in the flat layout, so the policy is restated relative to each published repository root. Without this, the blanket `*.tfvars` deny would silently withhold every account configuration file from the release.
@@ -149,7 +150,25 @@ The bump is read from **every commit since the last tag**, not only the head com
 
 The first release of a repository is always `v1.0.0`. Keywords are case-insensitive and must stand alone, so `#minor-fix` or `#majority` do not match. Only strict `vX.Y.Z` tags are considered, and a commit that is already tagged is not tagged again.
 
-Commits made by this tool use `InitialCommitMsg` / `UpdateCommitMsg`, which carry no keyword and so bump the patch version. To publish a release as a minor or major version, put the keyword in `UpdateCommitMsg` in a configuration file for that run.
+### How a release carries upstream keywords
+
+A release reaches a module repository as one sync commit, so the upstream commits that carry the keywords never do. The tool carries them across instead:
+
+1. Every module release commit ends with an `Upstream-Commit: <sha>` trailer naming the upstream commit it was cut from.
+2. The next release reads that trailer from the published repository, lists the upstream commits that touched `modules/<name>` since (`git log <sha>..HEAD -- modules/<name>`, which follows a merged pull request into its branch), and takes the highest keyword in their messages.
+3. That keyword goes on the release commit's subject line, `Update Cloudflare Landing Zone component release #major`. The upstream subjects are listed in the body as a changelog, with their own keywords rewritten as `[major]` and so on, so only the subject line counts.
+
+The run prints the bump and the tag the CI is expected to publish for each module, for example `Version: v1.4.2 -> v2.0.0 if this release commits (#major)`.
+
+When the range cannot be read, the release commit carries no keyword, the CI tags a patch, and the run warns. That happens when:
+
+- the repository was published before this trailer existed - the first release after upgrading records it, and later releases work;
+- the trailer names a commit the source does not have - a release cut from unpushed local commits, then from upstream. Cut releases from a pushed `main`, or with `-UseUpstreamSource`;
+- the source is not a Git work tree.
+
+Uncommitted changes under a module are published, since the release copies working-tree content, but no message describes them; the run warns about those too.
+
+`-ModuleBump patch|minor|major` (or `"ModuleBump"` in a configuration file) overrides the computed bump for every module in the run, in either direction. Combine it with `-Modules` to force one module. A module's first release is `v1.0.0` regardless. A keyword in `UpdateCommitMsg` itself is ignored.
 
 ### Offline plan fixtures
 
@@ -165,6 +184,50 @@ A module cannot be planned without input values. The offline plan uses each `exa
 
 - The job pushes tags with `GITHUB_TOKEN` and `contents: write`. If the organisation restricts workflow permissions to read-only at the organisation level, the tag push fails until that is relaxed for these repositories.
 - A tag ruleset protecting `v*` blocks the push unless GitHub Actions is on its bypass list.
+
+### Licence, README and description
+
+Besides the module itself and the CI scaffold, every module repository receives:
+
+| File | From |
+| :--- | :--- |
+| `LICENSE`, `NOTICE` | The source root. Apache 2.0 requires both to travel with a redistribution, and a public repository without a licence is all rights reserved. A missing one is warned about |
+| `README.md` | Generated. Upstream keeps no README per module on purpose, so one is built from the module's row in the `## The modules` table of `modules/README.md` (its summary and calling layer), the module block of `examples/basic/main.tf` (the usage example, repointed from `../..` to the published module), and `versions.tf` (the requirements table). Inputs and outputs are left to `variables.tf` and `outputs.tf`, which the Registry renders itself |
+
+A module that ships its own `LICENSE`, `NOTICE` or `README.md` keeps it. Like everything else in a module repository, edits made to these files directly are reverted on the next release.
+
+The generated README's usage block depends on where the repository can be reached from:
+
+- **Public, named `terraform-<provider>-<name>`**: the Registry address with a major-version constraint, `source = "<owner>/lz-zone-base/cloudflare"` and `version = "~> 1.0"`. The major comes from the tag this release is expected to get, so the README changes only on a major bump and never triggers a release by itself.
+- **Anything else**: `source = "git::https://github.com/<owner>/<repo>.git?ref=vX.Y.Z"`, since a private mirror has no Registry address.
+
+A new module repository is created with the description `<summary>. Terraform module from the Cloudflare Landing Zone. Community project, not affiliated with Cloudflare, Inc.`, which the Registry shows as the module's summary. The description of an existing repository is not changed. A module with no row in `modules/README.md` is published without a summary, with a warning in the plan.
+
+---
+
+## Publishing to the Terraform Registry
+
+The Registry accepts a module repository that is public, named `terraform-<provider>-<name>`, carries a `vX.Y.Z` tag, and has the standard layout (`main.tf`, `variables.tf`, `outputs.tf`, `README.md`, `examples/`). Module repositories released by this tool with the default `-ModuleRepoPattern` meet all of it once they are public and tagged. `terraform-cloudflare-lz-zone-base` under `your-org` becomes `your-org/lz-zone-base/cloudflare`.
+
+1. Release the modules alone, publicly, without the template:
+
+   ```powershell
+   .\Invoke-CloudflareLandingZoneRelease.ps1 `
+       -TargetOwner "your-org" `
+       -UseUpstreamSource `
+       -Visibility public `
+       -OnlyModules `
+       -ExcludeModules "_TEMPLATE" `
+       -WhatIf
+   ```
+
+   Check the plan, then run it again without `-WhatIf`. **`-OnlyModules` is essential**: without it the same run would publish the management repository with the same visibility, and that repository carries `deployment/accounts/**`. A public run that includes it is refused before anything is created, unless `-AllowPublicDeployment` is passed.
+
+2. Wait for every module repository's CI to pass and tag `v1.0.0`. The Registry will not publish a repository with no tag.
+3. Sign in to [registry.terraform.io](https://registry.terraform.io) with GitHub. For an organisation, grant the Terraform Registry OAuth app access to it (GitHub, *Settings* > *Applications* > *Authorized OAuth Apps*), or ask an organisation owner to approve it.
+4. For each repository: *Publish* > *Module*, then pick it. The Registry installs a webhook, so every later tag the module CI pushes is published without further action. A module added upstream later needs this step once.
+
+The namespace is the GitHub owner, and consumers write it into every `source`. Moving the repositories to another owner later gives every module a new address, so settle the owner first.
 
 ---
 
@@ -401,7 +464,9 @@ Save current settings to a new configuration file:
 | `-OnlyModules` | Switch | `false` | When set, only processes modules. |
 | `-ModuleSourceRef` | String | `latest` | The ref layer module sources are pinned to. `latest` resolves each module's highest `vX.Y.Z` tag, or `v1.0.0` where it has none yet. |
 | `-SkipSourceRewrite` | Switch | `false` | Leaves the layers' upstream module sources unchanged. |
+| `-ModuleBump` | String | `Auto` | `Auto` carries the highest `#major` / `#minor` / `#patch` from the upstream commits since each module's previous release. `patch`, `minor` or `major` forces that bump. See [How a release carries upstream keywords](#how-a-release-carries-upstream-keywords). |
 | `-ForceDeploymentUpdate` / `-ForceManagementUpdate` | Switch | `false` | Re-releases an already-seeded management (or flat deployment) repository, overwriting operator edits under `accounts/**`. |
+| `-AllowPublicDeployment` | Switch | `false` | Permits a `-Visibility public` run to include the management (or flat deployment) repository. Without it such a run is refused before anything is created. |
 | `-AllowForcePush` | Switch | `false` | Permits overwriting remote history. Without it, a target repository carrying unrelated commits is reported as failed rather than overwritten. |
 | `-SkipModuleCI` | Switch | `false` | Publishes module repositories without the CI scaffold. See [Module CI and Versioning](#module-ci-and-versioning). |
 | `-SkipAgentFiles` | Switch | `false` | Publishes repositories without `AGENTS.md` / `CLAUDE.md`. See [Agent Context Files](#agent-context-files). |
@@ -420,7 +485,7 @@ Read this before running the tool against a real GitHub account.
 - **The token is a credential with write access to your repositories.** A PAT with `repo` scope can create, read and write every repository the account can reach. Supply it via `$env:GITHUB_TOKEN`, an authenticated `gh` CLI session, or the interactive `SecureString` prompt. Do not hard-code it into a script or commit it to a configuration file.
 - **The token is never written to disk by this tool.** Staging repositories store only the clean `https://github.com/<owner>/<repo>.git` remote URL. The authenticated URL is passed as a transient command argument to `git fetch` and `git push` only, so it never reaches `.git/config`. Git output is redacted before being logged or included in an error message.
 - **`-SaveConfig` never persists secrets.** Only non-sensitive settings are exported.
-- **Repositories are created as private by default.** Passing `-Visibility public` publishes the Terraform tree, including the `deployment/accounts/**` variable files that carry Cloudflare account identifiers and domain names, to the open internet. Treat that as a deliberate disclosure decision, not a formatting choice.
+- **Repositories are created as private by default.** Passing `-Visibility public` publishes the Terraform tree, including the `deployment/accounts/**` variable files that carry Cloudflare account identifiers and domain names, to the open internet. Treat that as a deliberate disclosure decision, not a formatting choice. A public run that includes the management repository is refused unless `-AllowPublicDeployment` is passed; to publish modules alone, use `-OnlyModules`. Visibility is applied only when a repository is created, so an existing repository keeps its visibility whatever this run says.
 - **What is excluded from a release:** `.terraform/` provider and module caches, `*.tfstate` files, saved plans and crash logs are never copied. Terraform state in particular can contain secrets in plain text. When the source is a Git work tree, anything Git does not track is excluded as well, because the publish step stages with `git add --force` and the source `.gitignore` alone cannot keep a local file out.
 - **What is included:** every tracked file under the component directory - for the management repository, the whole source root except `modules/` - including `deployment/accounts/**/*.tfvars`. Those files hold account identifiers and domains. This is intentional, matching the upstream policy for a private repository with RBAC, but review the contents before releasing to a new owner.
 - **The management repository's pipelines run on its first push.** `ci.yml` and `secret-scanning.yml` trigger on push to `main`; neither holds a Cloudflare credential, and `terraform-plan.yml` / `terraform-apply.yml` are manual only, so publishing it changes nothing at Cloudflare.
@@ -430,7 +495,7 @@ Read this before running the tool against a real GitHub account.
 
 ## Running Tests
 
-Run the Pester test suite to validate discovery, configuration parsing, copy filtering, published ignore-rule correctness, module source rewriting and tag resolution, publishing and idempotency (against local bare repositories, so no GitHub access is required), and dry-run execution:
+Run the Pester test suite to validate discovery, configuration parsing, copy filtering, published ignore-rule correctness, module source rewriting and tag resolution, version keyword propagation (including a two-release run that checks the module CI's `next-version.sh` reaches the expected tag; it needs `bash` and is skipped without it), README generation, publishing and idempotency (against local bare repositories, so no GitHub access is required), and dry-run execution:
 
 ```powershell
 Invoke-Pester -Path ".\tests\ReleaseManager.Tests.ps1" -Output Detailed

@@ -20,6 +20,7 @@
   "OwnerType": "Auto",
   "InitialCommitMsg": "Initial release of Cloudflare Landing Zone component",
   "UpdateCommitMsg": "Update Cloudflare Landing Zone component release",
+  "ModuleBump": "Auto",
   "IncludeModules": [
     "All"
   ],

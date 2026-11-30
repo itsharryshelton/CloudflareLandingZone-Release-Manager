@@ -66,6 +66,13 @@
     The ref every repointed module source is pinned to. 'latest' (default) pins each module to
     the highest vX.Y.Z tag its published repository carries, or 'v1.0.0' - the first tag the
     module CI publishes - where it has none yet. Any other value is used as-is for every module.
+.PARAMETER ModuleBump
+    The version bump each module release commit asks the module CI for. 'Auto' (default) reads
+    the upstream commits that touched the module since its previous release - recorded in an
+    'Upstream-Commit:' trailer on that release commit - and carries the highest '#major',
+    '#minor' or '#patch' they contain. 'patch', 'minor' or 'major' forces that bump for every
+    module in the run; combine with -Modules to force one. A module's first release is always
+    v1.0.0, whatever this says.
 .PARAMETER SkipSourceRewrite
     Publishes the orchestration repository with the layers' upstream module sources unchanged.
     They point at '../../../modules/<module>' or a 'cloudflare-platform-modules' placeholder,
@@ -80,6 +87,11 @@
 .PARAMETER AllowForcePush
     Permits overwriting remote history when a target repository already carries unrelated commits.
     Without this switch such a repository is reported as failed rather than being overwritten.
+.PARAMETER AllowPublicDeployment
+    Permits a public run to include the management (or flat deployment) repository. Without it
+    such a run stops before anything is created, because that repository carries
+    'deployment/accounts/**' - account identifiers and domains. Publishing modules to the
+    Terraform Registry needs -OnlyModules, not this.
 .PARAMETER SkipModuleCI
     Publishes module repositories without the CI scaffold under 'templates/module' (fmt, validate,
     offline plan, secret scan and SemVer tagging). Because module repositories are strict mirrors,
@@ -180,6 +192,10 @@ param (
     [string]$ModuleSourceRef,
 
     [Parameter(Mandatory = $false)]
+    [ValidateSet("Auto", "patch", "minor", "major")]
+    [string]$ModuleBump,
+
+    [Parameter(Mandatory = $false)]
     [switch]$SkipSourceRewrite,
 
     [Parameter(Mandatory = $false)]
@@ -188,6 +204,9 @@ param (
 
     [Parameter(Mandatory = $false)]
     [switch]$AllowForcePush,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$AllowPublicDeployment,
 
     [Parameter(Mandatory = $false)]
     [switch]$SkipModuleCI,
@@ -221,6 +240,8 @@ Import-Module (Join-Path -Path $moduleDir -ChildPath "ConfigManager.psm1") -Forc
 Import-Module (Join-Path -Path $moduleDir -ChildPath "GitHubApi.psm1") -Force
 Import-Module (Join-Path -Path $moduleDir -ChildPath "RepoPublisher.psm1") -Force
 Import-Module (Join-Path -Path $moduleDir -ChildPath "SourceRewriter.psm1") -Force
+Import-Module (Join-Path -Path $moduleDir -ChildPath "ReleaseVersioning.psm1") -Force
+Import-Module (Join-Path -Path $moduleDir -ChildPath "ModuleDocs.psm1") -Force
 
 Write-ReleaseHeader -Title "Cloudflare Landing Zone - Release Manager" -Subtitle "Automated Private Repository Provisioning and Synchronisation"
 
@@ -254,8 +275,13 @@ if ($SkipModuleCI.IsPresent) { $config.IncludeModuleCI = $false }
 if ($SkipAgentFiles.IsPresent) { $config.IncludeAgentFiles = $false }
 if ($Modules.Count -gt 0) { $config.IncludeModules = $Modules }
 if ($ExcludeModules.Count -gt 0) { $config.ExcludeModules = $ExcludeModules }
+if (-not [string]::IsNullOrWhiteSpace($ModuleBump)) { $config.ModuleBump = $ModuleBump }
 
-# A configuration file bypasses the parameter's ValidateSet, so the layout is checked here.
+# A configuration file bypasses the parameters' ValidateSet, so these are checked here.
+if ($config.ModuleBump -notin @("Auto", "patch", "minor", "major")) {
+    throw [System.ArgumentException]::new("ModuleBump must be 'Auto', 'patch', 'minor' or 'major', not '$($config.ModuleBump)'.")
+}
+
 if ($config.DeploymentLayout -notin @("Management", "Flat")) {
     throw [System.ArgumentException]::new("DeploymentLayout must be 'Management' or 'Flat', not '$($config.DeploymentLayout)'.")
 }
@@ -372,6 +398,13 @@ if ($orchestrationType -eq "Management" -and $discovery.HasDeployment -and -not 
 
 Write-ReleaseSuccess "Discovered $(@($discovery.Modules).Count) modules and deployment framework."
 
+# The module table in modules/README.md supplies each module repository's description and
+# the summary line of its generated README.
+$moduleCatalogue = @{}
+if ($discovery.ModulesDirectory) {
+    $moduleCatalogue = Get-ModuleCatalogue -ReadmePath (Join-Path -Path $discovery.ModulesDirectory -ChildPath "README.md")
+}
+
 # Prompt interactively for missing core fields if Interactive switch is active
 if ($Interactive.IsPresent) {
     Write-SectionHeader -Title "Interactive Configuration Wizard"
@@ -478,7 +511,30 @@ Write-ReleaseInfo "Layer module sources: $(if ($config.RewriteModuleSources) { "
 Write-ReleaseInfo "Git transport: $(if ($config.GitTransport -eq 'ssh') { "SSH$(if ($config.SshKeyPath) { " with key '$($config.SshKeyPath)'" })" } else { 'HTTPS with the token' })"
 Write-ReleaseInfo "Module CI scaffold: $(if ($config.IncludeModuleCI) { "included from '$moduleScaffoldDir'" } else { 'skipped' })"
 Write-ReleaseInfo "Agent files (AGENTS.md / CLAUDE.md): $(if ($config.IncludeAgentFiles) { "included from '$agentTemplatesRoot'" } else { 'skipped' })"
+if (@($releasePlan | Where-Object { $_.ComponentType -eq "Module" }).Count -gt 0) {
+    Write-ReleaseInfo "Module extras: LICENSE and NOTICE from the source root, and a generated README.md, unless a module ships its own."
+    Write-ReleaseInfo "Module version bump: $(if ($config.ModuleBump -eq 'Auto') { 'Auto - the highest #major / #minor / #patch in the upstream commits since each module''s previous release' } else { "forced to '$($config.ModuleBump)' for every module in this run" })"
+    $registryExample = if ($config.TargetOwner) { Get-RegistryModuleAddress -Owner $config.TargetOwner -RepoName $examplePin } else { $null }
+    if ($config.Visibility -eq "public" -and $registryExample) {
+        Write-ReleaseInfo "Terraform Registry address, once published there: $registryExample (and so on per module)"
+    }
+    elseif ($config.Visibility -eq "public") {
+        Write-ReleaseWarning "'$examplePin' is not named 'terraform-<provider>-<name>', so the Terraform Registry will not accept these repositories."
+    }
+    $uncatalogued = @($releasePlan | Where-Object { $_.ComponentType -eq "Module" -and -not $moduleCatalogue.ContainsKey($_.ComponentName) } | ForEach-Object { $_.ComponentName })
+    if ($uncatalogued.Count -gt 0) {
+        Write-ReleaseWarning "No row in modules/README.md for: $($uncatalogued -join ', '). Their repository description and README carry no summary."
+    }
+}
 Write-ReleaseInfo "Total repositories to release: $(@($releasePlan).Count)"
+
+# Publishing modules for the Terraform Registry means a public run, and forgetting -OnlyModules
+# in it would expose the account tree. That is not undone by making the repository private again.
+$publicOrchestration = @($releasePlan | Where-Object { $_.ComponentType -ne "Module" -and $_.Visibility -eq "public" })
+$publicOrchestrationBlocked = ($publicOrchestration.Count -gt 0 -and -not $AllowPublicDeployment.IsPresent)
+if ($publicOrchestrationBlocked) {
+    Write-ReleaseWarning "This run would make '$($publicOrchestration[0].RepoName)' public, and it carries 'deployment/accounts/**'. Add -OnlyModules to publish modules alone, or -AllowPublicDeployment if that disclosure is intended. Execution will refuse it."
+}
 
 # Optional Save Configuration
 if (-not [string]::IsNullOrWhiteSpace($SaveConfig)) {
@@ -502,6 +558,12 @@ if ($Interactive.IsPresent) {
         Write-ReleaseWarning "Operation cancelled by user."
         return $null
     }
+}
+
+if ($publicOrchestrationBlocked) {
+    throw [System.InvalidOperationException]::new(
+        "Refusing to make '$($publicOrchestration[0].RepoName)' public: it carries 'deployment/accounts/**'. " +
+        "Pass -OnlyModules to publish the modules alone, or -AllowPublicDeployment if that disclosure is intended. Nothing was created.")
 }
 
 if ([string]::IsNullOrWhiteSpace($token)) {
@@ -603,7 +665,14 @@ foreach ($planItem in $releasePlan) {
         }
         else {
             Write-ReleaseInfo "Creating new $($planItem.Visibility) repository '$($planItem.RepoName)' under '$($planItem.TargetOwner)'..."
-            $desc = "Cloudflare Landing Zone - $($planItem.ComponentType): $($planItem.ComponentName)"
+            # The Terraform Registry shows a module repository's description as its summary.
+            $desc = if ($planItem.ComponentType -eq "Module") {
+                $entry = $moduleCatalogue[$planItem.ComponentName]
+                Get-ModuleRepoDescription -ModuleName $planItem.ComponentName -Manages $(if ($entry) { $entry.Manages } else { $null })
+            }
+            else {
+                "Cloudflare Landing Zone - $($planItem.ComponentType): $($planItem.ComponentName)"
+            }
             New-GitHubRemoteRepository -Token $token -Owner $planItem.TargetOwner -OwnerType $ownerType -RepoName $planItem.RepoName -Description $desc -Visibility $planItem.Visibility | Out-Null
             $itemResult.RepoCreated = $true
             Write-ReleaseSuccess "Remote repository created successfully."
@@ -701,10 +770,71 @@ foreach ($planItem in $releasePlan) {
             }
         }
 
+        $commitMessage = if ($stagingState.HistoryFetched) { $config.UpdateCommitMsg } else { $config.InitialCommitMsg }
+
+        if ($planItem.ComponentType -eq "Module") {
+            $licenceResult = Copy-SourceRootFile -SourceRoot $discovery.SourceRoot -FileNames @("LICENSE", "NOTICE") -DestinationDirectory $itemStagingDir
+            $itemResult.FileCount += $licenceResult.FileCount
+            foreach ($missing in $licenceResult.Missing) {
+                Write-ReleaseWarning "The source root has no '$missing', so '$($planItem.RepoName)' is published without one."
+            }
+
+            # The module CI reads the bump from the release commit alone, since the upstream
+            # commits that carry it never reach the module repository.
+            $publishedUpstream = if ($stagingState.HistoryFetched) { Get-PublishedUpstreamCommit -StagingPath $itemStagingDir } else { $null }
+            $change = Get-ModuleUpstreamChange -ModuleDirectory $planItem.SourcePath -SinceCommit $publishedUpstream
+            if ($change.Dirty) {
+                Write-ReleaseWarning "'modules/$($planItem.ComponentName)' has uncommitted changes. They are published, but no commit message describes them, so they cannot raise the version bump."
+            }
+
+            $bump = $null
+            $latestTag = $null
+            if ($stagingState.HistoryFetched) {
+                $latestTag = (Get-LatestSemVerTag -WorkingDirectory $stagingRoot -AuthenticatedUrl $authPushUrl).Tag
+                if ($config.ModuleBump -ne "Auto") {
+                    $bump = $config.ModuleBump
+                }
+                elseif ($change.Available) {
+                    $bump = $change.Bump
+                }
+                else {
+                    Write-ReleaseWarning "The version bump for '$($planItem.ComponentName)' cannot be derived: $($change.Reason). If this release commits, the module CI tags it a patch. Pass -ModuleBump minor or major in this run if it is not one; this release records the marker the next one reads."
+                }
+            }
+
+            $nextVersion = Get-NextReleaseVersion -LatestTag $latestTag -Bump $bump
+            Write-ReleaseInfo "Version: $(if ($latestTag) { $latestTag } else { 'none yet' }) -> $nextVersion if this release commits ($(if ($bump) { "#$bump" } elseif ($latestTag) { 'no keyword: patch' } else { 'first release' }))."
+
+            $readmePath = Join-Path -Path $itemStagingDir -ChildPath "README.md"
+            if (Test-Path -Path $readmePath) {
+                Write-ReleaseInfo "Module ships its own README.md; none was generated."
+            }
+            else {
+                $entry = $moduleCatalogue[$planItem.ComponentName]
+                $readme = New-ModuleReadmeContent `
+                    -ModuleName $planItem.ComponentName `
+                    -Owner $planItem.TargetOwner `
+                    -RepoName $planItem.RepoName `
+                    -ModuleDirectory $planItem.SourcePath `
+                    -Visibility $planItem.Visibility `
+                    -NextVersion $nextVersion `
+                    -Manages $(if ($entry) { $entry.Manages } else { $null }) `
+                    -Layer $(if ($entry) { $entry.Layer } else { $null }) `
+                    -UpstreamUrl $config.UpstreamRepoUrl
+                [System.IO.File]::WriteAllText($readmePath, $readme, [System.Text.UTF8Encoding]::new($false))
+                $itemResult.FileCount += 1
+            }
+
+            $commitMessage = New-ModuleReleaseCommitMessage `
+                -Subject $commitMessage `
+                -Bump $bump `
+                -Subjects $(if ($stagingState.HistoryFetched -and $change.Available) { $change.Subjects } else { @() }) `
+                -UpstreamCommit $change.HeadCommit
+        }
+
         Write-ReleaseInfo "Staged $($itemResult.FileCount) files for release."
 
         # D. Commit and Push
-        $commitMessage = if ($stagingState.HistoryFetched) { $config.UpdateCommitMsg } else { $config.InitialCommitMsg }
         Write-ReleaseInfo "Publishing to remote '$($config.DefaultBranch)' branch..."
 
         $publishRes = Publish-LocalRepository `
