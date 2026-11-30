@@ -30,6 +30,10 @@ function Get-ReleaseDefaultConfig {
         ModuleRepoPattern   = "terraform-cloudflare-lz-{module}"
         RewriteModuleSources = $true
         ModuleSourceRef     = "latest"
+        # 'git' sources each layer's modules from the repositories published by this tool;
+        # 'registry' from the public Terraform Registry, under ModuleRegistryNamespace.
+        ModuleSourceStyle   = "git"
+        ModuleRegistryNamespace = "CloudflareLandingZone"
         SeedDeploymentOnce  = $true
         IncludeModuleCI     = $true
         IncludeAgentFiles   = $true
@@ -161,6 +165,8 @@ function Export-ReleaseConfigFile {
         ModuleRepoPattern  = $Config.ModuleRepoPattern
         RewriteModuleSources = $Config.RewriteModuleSources
         ModuleSourceRef    = $Config.ModuleSourceRef
+        ModuleSourceStyle  = $Config.ModuleSourceStyle
+        ModuleRegistryNamespace = $Config.ModuleRegistryNamespace
         SeedDeploymentOnce = $Config.SeedDeploymentOnce
         IncludeModuleCI    = $Config.IncludeModuleCI
         IncludeAgentFiles  = $Config.IncludeAgentFiles
