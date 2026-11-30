@@ -10,6 +10,8 @@
   "ModuleRepoPattern": "terraform-cloudflare-lz-{module}",
   "RewriteModuleSources": true,
   "ModuleSourceRef": "latest",
+  "ModuleSourceStyle": "git",
+  "ModuleRegistryNamespace": "CloudflareLandingZone",
   "IncludeModuleCI": true,
   "IncludeAgentFiles": true,
   "Visibility": "private",

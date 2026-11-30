@@ -1004,6 +1004,153 @@ Describe "Module Source Rewriting" {
         }
     }
 
+    Context "Registry source style" {
+        BeforeEach {
+            $script:fixture = New-FixtureMonorepo
+            $script:staged = New-TestWorkspace
+            Copy-SourceDataAsIs -SourceDirectory $script:fixture -DestinationDirectory $script:staged -ComponentType "Management" -ExcludeTopLevel @("modules") | Out-Null
+            $script:repoNames = @{}
+            foreach ($m in @("_TEMPLATE", "zone_base", "dns_records", "cache_rules", "zone_rules")) {
+                $script:repoNames[$m] = Expand-RepoNameTemplate -Template "terraform-cloudflare-lz-{module}" -Prefix "cflz" -ModuleName $m
+            }
+        }
+
+        AfterEach {
+            Remove-Item -Path $script:fixture, $script:staged -Recurse -Force
+        }
+
+        It "Should source each module from the Registry with an exact version, aligned as terraform fmt aligns it" {
+            $result = Set-OrchestrationModuleSource -StagingDirectory $script:staged -ComponentType "Management" `
+                -ModuleRepoNames $script:repoNames -Owner "acme" -ModuleSourceRef "v1.2.3" `
+                -SourceStyle registry -RegistryNamespace "CloudflareLandingZone"
+
+            @($result.Rewrites).Count | Should -Be 4
+            ($result.Pins | Where-Object Module -eq "zone_base").Repo | Should -Be "CloudflareLandingZone/lz-zone-base/cloudflare"
+            ($result.Pins | Where-Object Module -eq "zone_base").Ref | Should -Be "1.2.3"
+
+            # The comment above 'source' ends one run; 'for_each' below joins it.
+            $zones = Get-Content -Path (Join-Path $script:staged "deployment\layers\zones\zones.tf")
+            $zones | Should -Contain '  source   = "CloudflareLandingZone/lz-zone-base/cloudflare"'
+            $zones | Should -Contain '  version  = "1.2.3"'
+            $zones | Should -Contain '  for_each = var.zones'
+            $zones | Should -Contain '  #   source = "git::https://github.com/yourorg/CloudflareLandingZone//modules/zone_base?ref=v1.0.0"'
+
+            $dns = Get-Content -Path (Join-Path $script:staged "deployment\layers\dns\dns.tf")
+            $dns | Should -Contain '  source  = "CloudflareLandingZone/lz-dns-records/cloudflare"'
+            $dns | Should -Contain '  version = "1.2.3"'
+
+            # Both modules in one file are rewritten, the second after the first's inserted line.
+            $rules = Get-Content -Path (Join-Path $script:staged "deployment\layers\rules\rules.tf")
+            @($rules | Where-Object { $_ -match '^\s+version = "1\.2\.3"$' }).Count | Should -Be 2
+
+            (Get-Content -Path (Join-Path $script:staged "deployment\layers\legacy\legacy.tf") -Raw) | Should -Match ([regex]::Escape('"../../../modules/retired_module"'))
+        }
+
+        It "Should give modules-auth no repository, and say whether the action skips when empty" {
+            $result = Set-OrchestrationModuleSource -StagingDirectory $script:staged -ComponentType "Management" `
+                -ModuleRepoNames $script:repoNames -Owner "acme" -ModuleSourceRef "v1.2.3" `
+                -SourceStyle registry -RegistryNamespace "CloudflareLandingZone"
+
+            $action = Get-Content -Path (Join-Path $script:staged ".github\actions\modules-auth\action.yml") -Raw
+            $action | Should -Match "default: ''"
+            $result.ModulesAuth.Updated | Should -Be $true
+            $result.ModulesAuth.SkipsWhenEmpty | Should -Be $false
+
+            Set-TestFile $script:staged ".github/actions/modules-auth/action.yml" @"
+inputs:
+  repository:
+    default: cloudflare-platform-modules
+runs:
+  steps:
+    - if: `${{ inputs.repository != '' }}
+"@
+            (Update-ModulesAuthRepository -RootDirectory $script:staged -Repositories @()).SkipsWhenEmpty | Should -Be $true
+        }
+
+        It "Should pin the Registry's latest version, and 1.0.0 with a warning state where it has none" {
+            $resolver = {
+                param($address)
+                if ($address -eq "CloudflareLandingZone/lz-zone-base/cloudflare") { [PSCustomObject]@{ Found = $true; Version = "1.4.0" } }
+                else { [PSCustomObject]@{ Found = $false; Version = $null } }
+            }
+            $result = Set-OrchestrationModuleSource -StagingDirectory $script:staged -ComponentType "Management" `
+                -ModuleRepoNames $script:repoNames -Owner "acme" -ModuleSourceRef "latest" `
+                -SourceStyle registry -RegistryNamespace "CloudflareLandingZone" -ResolveRegistryVersion $resolver
+
+            $zone = $result.Pins | Where-Object Module -eq "zone_base"
+            $zone.Ref | Should -Be "1.4.0"
+            $zone.State | Should -Be "latest on the Registry"
+            $dns = $result.Pins | Where-Object Module -eq "dns_records"
+            $dns.Ref | Should -Be "1.0.0"
+            $dns.State | Should -Be "not on the Registry"
+        }
+
+        It "Should write a non-tag ref as a version constraint" {
+            Set-OrchestrationModuleSource -StagingDirectory $script:staged -ComponentType "Management" `
+                -ModuleRepoNames $script:repoNames -Owner "acme" -ModuleSourceRef "~> 1.2" `
+                -SourceStyle registry -RegistryNamespace "CloudflareLandingZone" | Out-Null
+
+            Get-Content -Path (Join-Path $script:staged "deployment\layers\dns\dns.tf") | Should -Contain '  version = "~> 1.2"'
+        }
+
+        It "Should refuse a missing namespace or repository names the Registry cannot address" {
+            { Set-OrchestrationModuleSource -StagingDirectory $script:staged -ComponentType "Management" -ModuleRepoNames $script:repoNames -Owner "acme" -ModuleSourceRef "v1.0.0" -SourceStyle registry } |
+                Should -Throw -ExpectedMessage "*RegistryNamespace is required*"
+
+            $custom = @{ zone_base = "acme-tf-zone-base"; dns_records = "acme-tf-dns-records"; cache_rules = "acme-tf-cache-rules"; zone_rules = "acme-tf-zone-rules" }
+            { Set-OrchestrationModuleSource -StagingDirectory $script:staged -ComponentType "Management" -ModuleRepoNames $custom -Owner "acme" -ModuleSourceRef "v1.0.0" -SourceStyle registry -RegistryNamespace "acme" } |
+                Should -Throw -ExpectedMessage "*has no Terraform Registry address*"
+        }
+
+        It "Should keep the real upstream layers terraform fmt clean" -Skip:($script:NoSourceMonorepo -or -not (Get-Command -Name "terraform" -ErrorAction SilentlyContinue)) {
+            $real = New-TestWorkspace
+            try {
+                Copy-SourceDataAsIs -SourceDirectory $script:SourceMonorepo -DestinationDirectory $real -ComponentType "Management" -ExcludeTopLevel @("modules") | Out-Null
+                $names = @{}
+                foreach ($m in (Get-ChildItem -Path (Join-Path $script:SourceMonorepo "modules") -Directory)) {
+                    $names[$m.Name] = Expand-RepoNameTemplate -Template "terraform-cloudflare-lz-{module}" -ModuleName $m.Name
+                }
+                $layers = Join-Path $real "deployment\layers"
+
+                & terraform fmt -check -recursive $layers | Out-Null
+                $LASTEXITCODE | Should -Be 0 -Because "upstream layers should be fmt-clean before the rewrite"
+
+                $result = Set-OrchestrationModuleSource -StagingDirectory $real -ComponentType "Management" -ModuleRepoNames $names -Owner "acme" `
+                    -ModuleSourceRef "v1.0.0" -SourceStyle registry -RegistryNamespace "CloudflareLandingZone"
+                @($result.Rewrites).Count | Should -BeGreaterThan 30
+
+                $unformatted = & terraform fmt -check -recursive $layers
+                $LASTEXITCODE | Should -Be 0 -Because "terraform fmt would change: $($unformatted -join ', ')"
+            }
+            finally {
+                Remove-Item -Path $real -Recurse -Force
+            }
+        }
+    }
+
+    Context "Format-AttributeAlignment" {
+        It "Should align only the run around the index, stopping at comments, blanks and multi-line values" {
+            $lines = [System.Collections.Generic.List[string]]::new([string[]]@(
+                    'module "a" {',
+                    '  # note',
+                    '  source = "x"',
+                    '  version = "1.0.0"',
+                    '  for_each = var.m',
+                    '  providers = {',
+                    '    cloudflare = cloudflare',
+                    '  }',
+                    '  zone_id = "z"',
+                    '}'))
+            Format-AttributeAlignment -Lines $lines -Index 2
+
+            $lines[2] | Should -Be '  source   = "x"'
+            $lines[3] | Should -Be '  version  = "1.0.0"'
+            $lines[4] | Should -Be '  for_each = var.m'
+            $lines[5] | Should -Be '  providers = {'
+            $lines[8] | Should -Be '  zone_id = "z"'
+        }
+    }
+
     Context "Get-LatestSemVerTag" {
         It "Should return the highest strict vX.Y.Z tag, ignoring anything else" {
             $root = New-TestWorkspace
@@ -1207,6 +1354,24 @@ Describe "Release Plan Generation (Dry Run)" {
                 Should -Throw -ExpectedMessage "*Personal Access Token is required*"
             { & $script:ScriptPath -TargetOwner "test-org" -SourceRoot $script:planFixture -Visibility public -AllowPublicDeployment 6>$null 3>$null } |
                 Should -Throw -ExpectedMessage "*Personal Access Token is required*"
+        }
+
+        It "Should validate the registry source style up front" {
+            $plan = @(Invoke-DryRun @{ ModuleSourceStyle = "registry"; OnlyDeployment = $true })
+            $plan.Count | Should -Be 1
+
+            { Invoke-DryRun @{ ModuleSourceStyle = "registry"; ModuleRepoPattern = "{prefix}-tf-{module}" } } |
+                Should -Throw -ExpectedMessage "*does not produce 'terraform-<provider>-<name>' names*"
+
+            $cfg = Join-Path ([System.IO.Path]::GetTempPath()) "cflz-test-style-$([guid]::NewGuid()).json"
+            try {
+                Set-Content -Path $cfg -Value '{ "ModuleSourceStyle": "s3" }'
+                { & $script:ScriptPath -TargetOwner "test-org" -WhatIf -SourceRoot $script:planFixture -ConfigFile $cfg 6>$null } |
+                    Should -Throw -ExpectedMessage "*ModuleSourceStyle must be*"
+            }
+            finally {
+                Remove-Item -Path $cfg -Force -ErrorAction SilentlyContinue
+            }
         }
 
         It "Should reject an unknown ModuleBump from a configuration file" {

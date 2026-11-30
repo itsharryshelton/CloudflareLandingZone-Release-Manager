@@ -105,17 +105,52 @@ source = "git::https://github.com/<owner>/terraform-cloudflare-lz-zone-base.git?
 - **Taking a module update later.** The management repository is [seeded once](#the-management-repository-is-seeded-once), so its pins are never moved by a re-release. Bump a layer's `?ref=` by hand when you decide to take a module version.
 - `-SkipSourceRewrite`, or `"RewriteModuleSources": false`, publishes the upstream sources unchanged.
 
-`tf-matrix.sh` recognises a layer that creates zones by grepping for `/zone_base"` in its sources, which a per-module repository URL no longer contains. Apply ordering is unaffected - `zones` still lands in tier 2, as the `ci.yml` self-test asserts - but the guard that stops `zones` declaring itself into tier 3 in a `tier.tf` no longer fires.
+`tf-matrix.sh` recognises a layer that creates zones by grepping for `/zone_base"` in its sources, which neither a per-module repository URL nor a [Registry address](#sourcing-modules-from-the-terraform-registry) contains. Apply ordering is unaffected - `zones` still lands in tier 2, as the `ci.yml` self-test asserts - but the guard that stops `zones` declaring itself into tier 3 in a `tier.tf` no longer fires.
 
 ### modules-auth is pointed at the module repositories
 
 Upstream, `.github/actions/modules-auth` mints a GitHub App token for one repository, `cloudflare-platform-modules`. Its `repository` default is rewritten to the comma-separated list of module repositories the layers actually source (not `_TEMPLATE`), so no workflow call site needs editing. The App must be **installed on each of those repositories**.
 
+### Sourcing modules from the Terraform Registry
+
+Upstream publishes every module publicly on the Terraform Registry under the `CloudflareLandingZone` namespace. `-ModuleSourceStyle registry` points the management repository's layers there instead of at private module repositories:
+
+```hcl
+# upstream
+source = "../../../modules/zone_base"
+# management repository, -ModuleSourceStyle registry
+source  = "CloudflareLandingZone/lz-zone-base/cloudflare"
+version = "1.4.0"
+```
+
+```powershell
+.\Invoke-CloudflareLandingZoneRelease.ps1 `
+    -TargetOwner "your-organisation" `
+    -UseUpstreamSource `
+    -OnlyManagement `
+    -ModuleSourceStyle registry `
+    -WhatIf
+```
+
+| | `git` (default) | `registry` |
+| :--- | :--- | :--- |
+| Module repositories to publish | One per module, under your owner | None - pass `-OnlyManagement` |
+| `modules-auth` and the modules-reader GitHub App | Required, installed on every module repository | Not needed: the action is given no repository and skips itself |
+| Pin | `?ref=vX.Y.Z` | `version = "X.Y.Z"` |
+| `latest` resolves against | Your module repositories' tags | The Registry's latest published version |
+| Suits | Supply-chain control, air-gapped runners, modules you change yourself | Everyone else |
+
+- **Exact pins.** `latest` writes the exact version the Registry serves, not a range. Terraform's lock file records providers, not modules, so a range would let a new module release reach an account on the next `terraform init` without anyone choosing it. `-ModuleSourceRef v1.2.0` pins every module to `1.2.0`. Any other value is written as a constraint as-is: `-ModuleSourceRef "~> 1.2"` gives `version = "~> 1.2"`.
+- **Formatting.** The inserted `version` line is aligned with the attributes around it the way `terraform fmt` aligns them, so the management repository's `fmt` check stays green.
+- **Another namespace.** `-ModuleRegistryNamespace` points at another namespace, such as your own if you publish the modules publicly yourself. The names follow `-ModuleRepoPattern`, which must keep the `terraform-<provider>-<name>` form; the run refuses one that does not.
+- **modules-auth.** Its `repository` default is set to `''`. The action skips itself when it has no repository, from the upstream version that added that check. With an older upstream the run warns, because every `terraform init` job would still fail at the action.
+- **Not on the Registry.** A module the Registry does not serve, or a run that cannot reach it, is pinned to `1.0.0` with a warning.
+
 ### After the first release
 
-The management repository's `ci.yml` runs on its first push and fails at `modules-auth` until the repository is configured. Follow `.github/workflows/README.md` and `VARIABLES_AND_SECRETS.md` in the published repository:
+With the default `git` source style, the management repository's `ci.yml` runs on its first push and fails at `modules-auth` until the repository is configured. Follow `.github/workflows/README.md` and `VARIABLES_AND_SECRETS.md` in the published repository:
 
-1. Create the modules-reader GitHub App (*Contents: Read-only*) and install it on every module repository.
+1. Create the modules-reader GitHub App (*Contents: Read-only*) and install it on every module repository. Skip this and the two `MODULES_APP_*` settings with `-ModuleSourceStyle registry`.
 2. Set `MODULES_APP_ID`, `MODULES_APP_PRIVATE_KEY`, `TF_BACKEND_BUCKET`, `TF_BACKEND_ENDPOINT`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`.
 3. Run `.github/scripts/bootstrap-account-tokens.sh` and `bootstrap-environments.sh`, and complete the placeholders in `AGENTS.md`.
 
@@ -464,6 +499,8 @@ Save current settings to a new configuration file:
 | `-OnlyModules` | Switch | `false` | When set, only processes modules. |
 | `-ModuleSourceRef` | String | `latest` | The ref layer module sources are pinned to. `latest` resolves each module's highest `vX.Y.Z` tag, or `v1.0.0` where it has none yet. |
 | `-SkipSourceRewrite` | Switch | `false` | Leaves the layers' upstream module sources unchanged. |
+| `-ModuleSourceStyle` | String | `git` | `git` sources modules from the repositories this tool publishes; `registry` from the public Terraform Registry. See [Sourcing modules from the Terraform Registry](#sourcing-modules-from-the-terraform-registry). |
+| `-ModuleRegistryNamespace` | String | `CloudflareLandingZone` | Registry namespace for `-ModuleSourceStyle registry`. |
 | `-ModuleBump` | String | `Auto` | `Auto` carries the highest `#major` / `#minor` / `#patch` from the upstream commits since each module's previous release. `patch`, `minor` or `major` forces that bump. See [How a release carries upstream keywords](#how-a-release-carries-upstream-keywords). |
 | `-ForceDeploymentUpdate` / `-ForceManagementUpdate` | Switch | `false` | Re-releases an already-seeded management (or flat deployment) repository, overwriting operator edits under `accounts/**`. |
 | `-AllowPublicDeployment` | Switch | `false` | Permits a `-Visibility public` run to include the management (or flat deployment) repository. Without it such a run is refused before anything is created. |

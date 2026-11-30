@@ -66,6 +66,17 @@
     The ref every repointed module source is pinned to. 'latest' (default) pins each module to
     the highest vX.Y.Z tag its published repository carries, or 'v1.0.0' - the first tag the
     module CI publishes - where it has none yet. Any other value is used as-is for every module.
+.PARAMETER ModuleSourceStyle
+    How the orchestration repository's layers source their modules. 'git' (default) points
+    each at the module repository this tool publishes, with '?ref=<tag>', read through the
+    modules-auth GitHub App. 'registry' points each at the public Terraform Registry,
+    '<namespace>/lz-<module>/cloudflare' with an exact 'version', and empties modules-auth:
+    no module repositories need publishing and no App is needed. -ModuleSourceRef applies
+    to either: 'latest' pins the latest release, a tag such as 'v1.2.0' pins that version,
+    and in registry style any other value is written as a version constraint.
+.PARAMETER ModuleRegistryNamespace
+    Terraform Registry namespace the registry source style points at. Default
+    'CloudflareLandingZone', where upstream publishes the modules.
 .PARAMETER ModuleBump
     The version bump each module release commit asks the module CI for. 'Auto' (default) reads
     the upstream commits that touched the module since its previous release - recorded in an
@@ -192,6 +203,13 @@ param (
     [string]$ModuleSourceRef,
 
     [Parameter(Mandatory = $false)]
+    [ValidateSet("git", "registry")]
+    [string]$ModuleSourceStyle,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ModuleRegistryNamespace,
+
+    [Parameter(Mandatory = $false)]
     [ValidateSet("Auto", "patch", "minor", "major")]
     [string]$ModuleBump,
 
@@ -276,8 +294,21 @@ if ($SkipAgentFiles.IsPresent) { $config.IncludeAgentFiles = $false }
 if ($Modules.Count -gt 0) { $config.IncludeModules = $Modules }
 if ($ExcludeModules.Count -gt 0) { $config.ExcludeModules = $ExcludeModules }
 if (-not [string]::IsNullOrWhiteSpace($ModuleBump)) { $config.ModuleBump = $ModuleBump }
+if (-not [string]::IsNullOrWhiteSpace($ModuleSourceStyle)) { $config.ModuleSourceStyle = $ModuleSourceStyle }
+if (-not [string]::IsNullOrWhiteSpace($ModuleRegistryNamespace)) { $config.ModuleRegistryNamespace = $ModuleRegistryNamespace }
 
 # A configuration file bypasses the parameters' ValidateSet, so these are checked here.
+if ($config.ModuleSourceStyle -notin @("git", "registry")) {
+    throw [System.ArgumentException]::new("ModuleSourceStyle must be 'git' or 'registry', not '$($config.ModuleSourceStyle)'.")
+}
+if ($config.ModuleSourceStyle -eq "registry") {
+    if ([string]::IsNullOrWhiteSpace($config.ModuleRegistryNamespace)) {
+        throw [System.ArgumentException]::new("ModuleRegistryNamespace must be set when ModuleSourceStyle is 'registry'.")
+    }
+    if ($null -eq (Get-RegistryModuleAddress -Owner $config.ModuleRegistryNamespace -RepoName (Expand-RepoNameTemplate -Template $config.ModuleRepoPattern -Prefix $config.Prefix -ModuleName "zone_base"))) {
+        throw [System.ArgumentException]::new("ModuleRepoPattern '$($config.ModuleRepoPattern)' does not produce 'terraform-<provider>-<name>' names, so the registry source style has no addresses to point at.")
+    }
+}
 if ($config.ModuleBump -notin @("Auto", "patch", "minor", "major")) {
     throw [System.ArgumentException]::new("ModuleBump must be 'Auto', 'patch', 'minor' or 'major', not '$($config.ModuleBump)'.")
 }
@@ -507,7 +538,23 @@ Write-Host ("-" * 108) -ForegroundColor DarkGray
 Write-ReleaseInfo "Source: $($config.SourceRoot)"
 Write-ReleaseInfo "Orchestration layout: $($config.DeploymentLayout)$(if ($orchestrationType -eq 'Management') { " (source root minus 'modules/', pipelines included)" } else { " ('deployment/' only, no pipelines)" })"
 $examplePin = Expand-RepoNameTemplate -Template $config.ModuleRepoPattern -Prefix $config.Prefix -ModuleName "zone_base"
-Write-ReleaseInfo "Layer module sources: $(if ($config.RewriteModuleSources) { "repointed to git::https://github.com/$($config.TargetOwner)/$examplePin.git?ref=<$($config.ModuleSourceRef)> (and so on per module)" } else { 'left as upstream wrote them' })"
+$hasOrchestration = @($releasePlan | Where-Object { $_.ComponentType -ne "Module" }).Count -gt 0
+if ($hasOrchestration) {
+    $sourceDescription = if (-not $config.RewriteModuleSources) {
+        'left as upstream wrote them'
+    }
+    elseif ($config.ModuleSourceStyle -eq "registry") {
+        "repointed to the Terraform Registry: $(Get-RegistryModuleAddress -Owner $config.ModuleRegistryNamespace -RepoName $examplePin), version <$($config.ModuleSourceRef)> (and so on per module); modules-auth gets no repository"
+    }
+    else {
+        "repointed to git::https://github.com/$($config.TargetOwner)/$examplePin.git?ref=<$($config.ModuleSourceRef)> (and so on per module)"
+    }
+    Write-ReleaseInfo "Layer module sources: $sourceDescription"
+
+    if ($config.RewriteModuleSources -and $config.ModuleSourceStyle -eq "registry" -and @($releasePlan | Where-Object { $_.ComponentType -eq "Module" }).Count -gt 0) {
+        Write-ReleaseWarning "The registry source style points the layers at '$($config.ModuleRegistryNamespace)' on the Terraform Registry, not at the module repositories this run publishes. Add -OnlyDeployment unless you mean to publish them too."
+    }
+}
 Write-ReleaseInfo "Git transport: $(if ($config.GitTransport -eq 'ssh') { "SSH$(if ($config.SshKeyPath) { " with key '$($config.SshKeyPath)'" })" } else { 'HTTPS with the token' })"
 Write-ReleaseInfo "Module CI scaffold: $(if ($config.IncludeModuleCI) { "included from '$moduleScaffoldDir'" } else { 'skipped' })"
 Write-ReleaseInfo "Agent files (AGENTS.md / CLAUDE.md): $(if ($config.IncludeAgentFiles) { "included from '$agentTemplatesRoot'" } else { 'skipped' })"
@@ -715,32 +762,59 @@ foreach ($planItem in $releasePlan) {
                 Get-LatestSemVerTag -WorkingDirectory $stagingRoot -AuthenticatedUrl (Get-GitRemoteUrl -Transport $transport -Owner $owner -RepoName $moduleRepo -Token $token)
             }.GetNewClosure()
 
+            # The Registry's own API is what 'terraform init' resolves against, so the pin is
+            # whatever it currently serves as the latest version.
+            $resolveRegistry = {
+                param($address)
+                try {
+                    $info = Invoke-RestMethod -Uri "https://registry.terraform.io/v1/modules/$address" -TimeoutSec 30 -ErrorAction Stop
+                    [PSCustomObject]@{ Found = $true; Version = $info.version }
+                }
+                catch {
+                    [PSCustomObject]@{ Found = $false; Version = $null }
+                }
+            }
+
             $rewrite = Set-OrchestrationModuleSource `
                 -StagingDirectory $itemStagingDir `
                 -ComponentType $planItem.ComponentType `
                 -ModuleRepoNames $moduleRepoNames `
                 -Owner $owner `
                 -ModuleSourceRef $config.ModuleSourceRef `
-                -ResolveLatestTag $resolveTag
+                -ResolveLatestTag $resolveTag `
+                -SourceStyle $config.ModuleSourceStyle `
+                -RegistryNamespace $config.ModuleRegistryNamespace `
+                -ResolveRegistryVersion $resolveRegistry
 
             foreach ($unknown in $rewrite.UnknownModules) {
                 Write-ReleaseWarning "A layer sources upstream module '$unknown', which is not under 'modules/'. Its source was left unchanged and will not resolve."
             }
 
-            Write-ReleaseInfo "Repointed $(@($rewrite.Rewrites).Count) module sources in $($rewrite.LayerCount) layers at $(@($rewrite.Pins).Count) module repositories:"
+            $registryStyle = ($config.ModuleSourceStyle -eq "registry")
+            Write-ReleaseInfo "Repointed $(@($rewrite.Rewrites).Count) module sources in $($rewrite.LayerCount) layers at $(@($rewrite.Pins).Count) $(if ($registryStyle) { 'Terraform Registry modules' } else { 'module repositories' }):"
             foreach ($pin in $rewrite.Pins) {
-                Write-ReleaseInfo ("  {0,-28} -> {1}?ref={2} ({3})" -f $pin.Module, $pin.Repo, $pin.Ref, $pin.State)
+                $pinText = if ($registryStyle) { "{0} version {1}" -f $pin.Repo, $pin.Ref } else { "{0}?ref={1}" -f $pin.Repo, $pin.Ref }
+                Write-ReleaseInfo ("  {0,-28} -> {1} ({2})" -f $pin.Module, $pinText, $pin.State)
             }
             foreach ($missing in @($rewrite.Pins | Where-Object { $_.State -eq "repository not found" })) {
                 Write-ReleaseWarning "Module repository '$owner/$($missing.Repo)' does not exist. Publish it, or 'terraform init' fails for every layer that sources '$($missing.Module)'."
             }
+            foreach ($missing in @($rewrite.Pins | Where-Object { $_.State -eq "not on the Registry" })) {
+                Write-ReleaseWarning "'$($missing.Repo)' is not on the Terraform Registry, or the Registry could not be reached. It was pinned to 1.0.0; 'terraform init' fails for every layer that sources '$($missing.Module)' until it is published."
+            }
 
             if ($null -ne $rewrite.ModulesAuth) {
-                if ($rewrite.ModulesAuth.Updated) {
-                    Write-ReleaseInfo "modules-auth now mints its token for those $(@($rewrite.Pins).Count) repositories. Install the modules-reader GitHub App on each of them."
+                if (-not $rewrite.ModulesAuth.Updated) {
+                    Write-ReleaseWarning "modules-auth was not updated ($($rewrite.ModulesAuth.Reason)). $(if ($registryStyle) { "Pass it an empty 'repository' at every call site." } else { "Pass the module repositories to it as a comma-separated 'repository' at every call site." })"
+                }
+                elseif ($registryStyle -and $rewrite.ModulesAuth.SkipsWhenEmpty) {
+                    Write-ReleaseInfo "modules-auth has no repository to cover and skips itself. The modules-reader GitHub App and MODULES_APP_ID / MODULES_APP_PRIVATE_KEY are not needed."
+                }
+                elseif ($registryStyle) {
+                    Write-ReleaseWarning "modules-auth was given no repository, but this version of the action does not skip itself when empty, so every 'terraform init' job fails at it. Release from an upstream whose modules-auth checks for an empty 'repository'."
                 }
                 else {
-                    Write-ReleaseWarning "modules-auth was not updated ($($rewrite.ModulesAuth.Reason)). Pass the module repositories to it as a comma-separated 'repository' at every call site."
+                    Write-ReleaseInfo "modules-auth now mints its token for those $(@($rewrite.Pins).Count) repositories. Install the modules-reader GitHub App on each of them."
                 }
             }
         }
@@ -880,10 +954,17 @@ if ($CleanStaging -and (Test-Path -Path $stagingRoot)) {
 # 8. Final Summary
 if ($orchestrationType -eq "Management" -and @($results | Where-Object { $_.ComponentType -eq "Management" -and $_.Status -eq "Completed" }).Count -gt 0) {
     Write-SectionHeader -Title "Management Repository: Next Steps"
-    Write-ReleaseInfo "1. Create the modules-reader GitHub App and install it on every module repository listed above."
-    Write-ReleaseInfo "2. Set MODULES_APP_ID, MODULES_APP_PRIVATE_KEY, TF_BACKEND_BUCKET, TF_BACKEND_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY."
-    Write-ReleaseInfo "3. Run .github/scripts/bootstrap-account-tokens.sh and bootstrap-environments.sh, then complete AGENTS.md."
-    Write-ReleaseInfo "Until then the management repository's CI fails at 'modules-auth'. See .github/workflows/README.md and VARIABLES_AND_SECRETS.md there."
+    if ($config.RewriteModuleSources -and $config.ModuleSourceStyle -eq "registry") {
+        Write-ReleaseInfo "1. Set TF_BACKEND_BUCKET, TF_BACKEND_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY. Modules come from the Terraform Registry, so no modules-reader GitHub App is needed."
+        Write-ReleaseInfo "2. Run .github/scripts/bootstrap-account-tokens.sh and bootstrap-environments.sh, then complete AGENTS.md."
+        Write-ReleaseInfo "See .github/workflows/README.md and VARIABLES_AND_SECRETS.md there."
+    }
+    else {
+        Write-ReleaseInfo "1. Create the modules-reader GitHub App and install it on every module repository listed above."
+        Write-ReleaseInfo "2. Set MODULES_APP_ID, MODULES_APP_PRIVATE_KEY, TF_BACKEND_BUCKET, TF_BACKEND_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY."
+        Write-ReleaseInfo "3. Run .github/scripts/bootstrap-account-tokens.sh and bootstrap-environments.sh, then complete AGENTS.md."
+        Write-ReleaseInfo "Until then the management repository's CI fails at 'modules-auth'. See .github/workflows/README.md and VARIABLES_AND_SECRETS.md there."
+    }
 }
 
 Write-SectionHeader -Title "Release Execution Summary"
