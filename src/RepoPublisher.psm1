@@ -509,7 +509,8 @@ function ConvertFrom-GitHubSshGreeting {
     )
 
     if ([string]::IsNullOrEmpty($Text)) { return $null }
-    $match = [regex]::Match($Text, "Hi (?<login>[A-Za-z0-9-]+)(?:/[A-Za-z0-9._-]+)?! You've successfully authenticated")
+    # Underscore: an Enterprise Managed User login is <name>_<shortcode>.
+    $match = [regex]::Match($Text, "Hi (?<login>[A-Za-z0-9_-]+)(?:/[A-Za-z0-9._-]+)?! You've successfully authenticated")
     if ($match.Success) { return $match.Groups["login"].Value }
     return $null
 }
