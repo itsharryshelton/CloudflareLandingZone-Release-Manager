@@ -726,6 +726,8 @@ Describe "Publishing Mechanics" {
         It "Should read the login from GitHub's SSH greeting, and nothing from a failure" {
             ConvertFrom-GitHubSshGreeting -Text "Hi HarrySheltonFocus! You've successfully authenticated, but GitHub does not provide shell access." |
                 Should -Be "HarrySheltonFocus"
+            ConvertFrom-GitHubSshGreeting -Text "Hi mona-lisa_acme! You've successfully authenticated, but GitHub does not provide shell access." |
+                Should -Be "mona-lisa_acme"
             ConvertFrom-GitHubSshGreeting -Text "Hi acme/deploy-repo! You've successfully authenticated, but GitHub does not provide shell access." |
                 Should -Be "acme"
             ConvertFrom-GitHubSshGreeting -Text "git@github.com: Permission denied (publickey)." | Should -BeNullOrEmpty
