@@ -156,7 +156,7 @@ Describe "Configuration Manager" {
             $config.SeedDeploymentOnce | Should -Be $true
             $config.Visibility | Should -Be "private"
             $config.DefaultBranch | Should -Be "main"
-            $config.UpstreamRepoUrl | Should -Be "https://github.com/itsharryshelton/CloudflareLandingZone.git"
+            $config.UpstreamRepoUrl | Should -Be "https://github.com/CloudflareLandingZone/cflz-management.git"
             $config.UpstreamRef | Should -Be "main"
         }
     }
@@ -175,7 +175,7 @@ Describe "Configuration Manager" {
                 $imported = Import-ReleaseConfigFile -Path $tempConfigPath
                 $imported.TargetOwner | Should -Be "TestOrg"
                 $imported.Visibility | Should -Be "private"
-                $imported.UpstreamRepoUrl | Should -Be "https://github.com/itsharryshelton/CloudflareLandingZone.git"
+                $imported.UpstreamRepoUrl | Should -Be "https://github.com/CloudflareLandingZone/cflz-management.git"
                 $imported.DeploymentLayout | Should -Be "Management"
                 $imported.ManagementRepoName | Should -Be "{prefix}-management"
                 $imported.ModuleSourceRef | Should -Be "latest"
@@ -508,16 +508,17 @@ Describe "Module CI Scaffold" {
     }
 
     Context "Shipped template" {
-        It "Should carry the CI workflow, the secret scan, the tag script and the scanner config" {
+        It "Should carry the CI workflow, the secret scan, the tag script and the scanner and lint configs" {
             Test-Path -Path (Join-Path $script:moduleScaffold ".github\workflows\ci.yml") | Should -Be $true
             Test-Path -Path (Join-Path $script:moduleScaffold ".github\workflows\secret-scanning.yml") | Should -Be $true
             Test-Path -Path (Join-Path $script:moduleScaffold ".github\scripts\next-version.sh") | Should -Be $true
             Test-Path -Path (Join-Path $script:moduleScaffold ".betterleaks.toml") | Should -Be $true
+            Test-Path -Path (Join-Path $script:moduleScaffold ".tflint.hcl") | Should -Be $true
         }
 
         It "Should gate the release tag on every check" {
             $ci = Get-Content -Path (Join-Path $script:moduleScaffold ".github\workflows\ci.yml") -Raw
-            $ci | Should -Match "needs: \[fmt, validate, offline-plan, secret-scan\]"
+            $ci | Should -Match "needs: \[fmt, lint, validate, offline-plan, secret-scan\]"
         }
     }
 
@@ -528,7 +529,7 @@ Describe "Module CI Scaffold" {
                 Set-Content -Path (Join-Path $dest "main.tf") -Value "resource test {}"
                 $result = Copy-ComponentScaffold -ScaffoldDirectory $script:moduleScaffold -DestinationDirectory $dest
 
-                $result.FileCount | Should -Be 4
+                $result.FileCount | Should -Be 5
                 Test-Path -Path (Join-Path $dest ".github\workflows\ci.yml") | Should -Be $true
                 Test-Path -Path (Join-Path $dest "main.tf") | Should -Be $true
             }
@@ -547,7 +548,7 @@ Describe "Module CI Scaffold" {
 
                 (Get-Content -Path (Join-Path $dest ".github\workflows\ci.yml") -Raw).Trim() | Should -Be "name: module-own"
                 $result.KeptFromSource | Should -Contain ".github\workflows\ci.yml"
-                $result.FileCount | Should -Be 3
+                $result.FileCount | Should -Be 4
             }
             finally {
                 if (Test-Path -Path $dest) { Remove-Item -Path $dest -Recurse -Force }

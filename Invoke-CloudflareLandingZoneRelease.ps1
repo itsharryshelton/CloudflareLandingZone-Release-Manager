@@ -10,7 +10,8 @@
     with it and still find 'deployment/layers/*' at the path they expect. Its layers are
     repointed at the per-module repositories published in the same run, pinned to a tag.
 .PARAMETER SourceRoot
-    Path to the root CloudflareLandingZone repository containing 'deployment' and 'modules'.
+    Path to the source repository: a management repository such as cflz-management
+    ('deployment' and '.github'), or a monorepo that also carries 'modules'.
 .PARAMETER DeploymentLayout
     'Management' (default) publishes the source root minus 'modules/' as '{prefix}-management'.
     'Flat' publishes only the 'deployment/' directory, as its own repository root, under
@@ -23,7 +24,9 @@
     from the local working tree, guaranteeing the published content matches what is on GitHub.
 .PARAMETER UpstreamRepoUrl
     Upstream repository to clone when -UseUpstreamSource is specified.
-    Default: 'https://github.com/itsharryshelton/CloudflareLandingZone.git'.
+    Default: 'https://github.com/CloudflareLandingZone/cflz-management.git', the template
+    management repository. Point it at a monorepo with 'modules/' to publish module
+    repositories as well.
 .PARAMETER UpstreamRef
     Branch or tag to clone from the upstream repository. Default: 'main'.
 .PARAMETER TargetOwner
@@ -542,6 +545,11 @@ $hasOrchestration = @($releasePlan | Where-Object { $_.ComponentType -ne "Module
 if ($hasOrchestration) {
     $sourceDescription = if (-not $config.RewriteModuleSources) {
         'left as upstream wrote them'
+    }
+    elseif (@($discovery.Modules).Count -eq 0) {
+        # A management repository source, such as cflz-management, has no 'modules/': its
+        # layers already name released modules, so nothing is there to repoint.
+        "left as the source has them - it has no 'modules/', so its layers already name released modules"
     }
     elseif ($config.ModuleSourceStyle -eq "registry") {
         "repointed to the Terraform Registry: $(Get-RegistryModuleAddress -Owner $config.ModuleRegistryNamespace -RepoName $examplePin), version <$($config.ModuleSourceRef)> (and so on per module); modules-auth gets no repository"

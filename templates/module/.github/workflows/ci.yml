@@ -24,6 +24,7 @@ concurrency:
 
 env:
   TF_VERSION: '1.14.6'
+  TFLINT_VERSION: 'v0.63.1'
   TF_IN_AUTOMATION: '1'
   TF_INPUT: '0'
 
@@ -43,6 +44,36 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
       - run: terraform fmt -check -recursive -diff
+
+  # ---------------------------------------------------------------------------
+  lint:
+    name: tflint
+    runs-on: ubuntu-latest
+    env:
+      # Absolute path so --recursive keeps using the repository root config as it
+      # descends into examples/ and child modules, rather than silently linting
+      # with defaults.
+      TFLINT_CONFIG_FILE: ${{ github.workspace }}/.tflint.hcl
+      # tflint --init pulls rulesets from the GitHub API; without a token it hits
+      # the anonymous rate limit.
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install TFLint ${{ env.TFLINT_VERSION }}
+        run: |
+          set -euo pipefail
+          # The release archive is downloaded and unpacked directly rather than
+          # piping the upstream install script into a shell, so the only thing
+          # executed is the pinned, published binary.
+          curl -fsSL -o tflint.zip \
+            "https://github.com/terraform-linters/tflint/releases/download/${TFLINT_VERSION}/tflint_linux_amd64.zip"
+          sudo unzip -o tflint.zip tflint -d /usr/local/bin
+          rm -f tflint.zip
+          tflint --version
+
+      - run: tflint --init
+      - run: tflint --recursive --format compact
 
   # ---------------------------------------------------------------------------
   validate:
@@ -198,7 +229,7 @@ jobs:
     name: publish version tag
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [fmt, validate, offline-plan, secret-scan]
+    needs: [fmt, lint, validate, offline-plan, secret-scan]
     permissions:
       contents: write
     # Two pushes landing close together must not both read the same latest tag

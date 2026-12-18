@@ -21,7 +21,7 @@ function Get-ReleaseDefaultConfig {
     return [PSCustomObject]@{
         SourceRoot          = $defaultSourceRoot
         UseUpstreamSource   = $false
-        UpstreamRepoUrl     = "https://github.com/itsharryshelton/CloudflareLandingZone.git"
+        UpstreamRepoUrl     = "https://github.com/CloudflareLandingZone/cflz-management.git"
         UpstreamRef         = "main"
         Prefix              = "cflz"
         DeploymentLayout    = "Management"

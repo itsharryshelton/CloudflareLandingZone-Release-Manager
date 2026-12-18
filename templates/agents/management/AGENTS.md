@@ -11,8 +11,8 @@ Cloudflare Landing Zone framework managed via Terraform and GitHub Actions.
 - Specific Constraints: *To be Edited* (e.g., PCI-DSS, strict egress controls)
 
 # Code Repositories & State
-- Upstream Base: https://github.com/itsharryshelton/CloudflareLandingZone
-- Local Module Path: ./modules/cloned
+- Template Base: https://github.com/CloudflareLandingZone/cflz-management
+- Modules: https://github.com/orgs/CloudflareLandingZone/repositories (one `terraform-cloudflare-lz-<module>` repository per module).
 - Modules follow a repo-per-module model for clean isolation and tagging.
 - Layers under `deployment/layers/` source each module from its own repository at a pinned `?ref=` tag. A module change reaches this repository only when that tag is bumped.
 - State files are stored in Cloudflare R2, organised as one state file per layer.

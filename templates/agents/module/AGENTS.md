@@ -6,7 +6,8 @@ This repo is a supporting Terraform Modules.
 - This Repo is completely customer agnostic - all customer information and terraform layeres are stored within the Management Repo.
 
 # Code Repositories & State
-- Upstream Base: https://github.com/itsharryshelton/CloudflareLandingZone
+- Management Repo (layers, account configuration, pipelines): https://github.com/CloudflareLandingZone/cflz-management
+- Module template and authoring guide: https://github.com/CloudflareLandingZone/terraform-cloudflare-lz-template
 - Modules follow a repo-per-module model for clean isolation and tagging.
 
 # Architecture & Safety Rules
