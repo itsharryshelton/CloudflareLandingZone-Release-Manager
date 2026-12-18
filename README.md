@@ -3,15 +3,39 @@
 Automated release management and synchronisation tool for the **Cloudflare Landing Zone** platform.
 
 This tool automates the provisioning of private GitHub repositories and clean synchronisation of Terraform code for:
-1. **The management repository**: the upstream repository root minus `modules/` - the plan / apply pipelines under `.github/`, `deployment/`, and the operator documentation.
-2. **Every individual Landing Zone module** (each subdirectory in `modules/`), each in its own versioned repository.
+1. **The management repository**: the source repository root minus `modules/` - the plan / apply pipelines under `.github/`, `deployment/`, and the operator documentation.
+2. **Every individual Landing Zone module** (each subdirectory in `modules/`), each in its own versioned repository - when the source has a `modules/` directory.
+
+### Where the source comes from
+
+The Cloudflare Landing Zone is no longer one monorepo. Its parts live in the [CloudflareLandingZone organisation](https://github.com/orgs/CloudflareLandingZone/repositories):
+
+| Repository | Holds |
+|---|---|
+| [`cflz-management`](https://github.com/CloudflareLandingZone/cflz-management) | The template management repository: layers, example accounts, pipelines. The default `-UpstreamRepoUrl`. |
+| `terraform-cloudflare-lz-<module>` | One repository per module, published on the [Terraform Registry](https://registry.terraform.io/namespaces/CloudflareLandingZone) and developed there |
+| [`terraform-cloudflare-lz-template`](https://github.com/CloudflareLandingZone/terraform-cloudflare-lz-template) | The starting point and authoring guide for a new module |
+
+The former monorepo, [itsharryshelton/CloudflareLandingZone](https://github.com/itsharryshelton/CloudflareLandingZone), is archived as an example.
+
+So the usual job is now to **seed a customer's private management repository** from `cflz-management`. Its layers already source every module from the Registry at a pinned version, so there is nothing else to publish and no source to rewrite:
+
+```powershell
+.\Invoke-CloudflareLandingZoneRelease.ps1 `
+    -TargetOwner "CustomerOrg" `
+    -UseUpstreamSource `
+    -OnlyManagement `
+    -Visibility "private"
+```
+
+GitHub's **Use this template** on `cflz-management` does the same by hand. The module publishing described below applies only to a source that still carries `modules/` - the archived monorepo, or a fork of it - for example to keep private copies of the modules.
 
 ---
 
 ## Key Features
 
 - Automatically creates private GitHub repositories under any specified GitHub Organisation or User account via the GitHub REST API.
-- Upstream Sourcing with `-UseUpstreamSource`, the release is cut from a fresh clone of `https://github.com/itsharryshelton/CloudflareLandingZone` (blobless, so the history is there to [carry version keywords](#version-keywords) but file contents are fetched for the checked-out tree only)
+- Upstream Sourcing with `-UseUpstreamSource`, the release is cut from a fresh clone of `https://github.com/CloudflareLandingZone/cflz-management` by default, or any `-UpstreamRepoUrl` (blobless, so the history is there to [carry version keywords](#version-keywords) but file contents are fetched for the checked-out tree only)
 - Module repositories are ready for the Terraform Registry: each gets the upstream `LICENSE` and `NOTICE`, a generated `README.md` and a descriptive repository description. See [Publishing to the Terraform Registry](#publishing-to-the-terraform-registry).
 - The management repository ships with the upstream pipelines and keeps `deployment/` at the path they expect, and its layers are repointed at the published module repositories, pinned to a tag. See [Management Repository](#management-repository).
 - A release cut from a local checkout publishes Git-tracked files only, so untracked local files (agent settings, scratch notes, an operator's `local.auto.tfvars`) never reach a published repository.
@@ -166,10 +190,11 @@ Every module repository is published with a CI scaffold from [templates/module](
 
 | File | Purpose |
 | :--- | :--- |
-| `.github/workflows/ci.yml` | `terraform fmt`, `terraform init` / `validate`, offline `terraform plan`, and the release tag |
+| `.github/workflows/ci.yml` | `terraform fmt`, `tflint`, `terraform init` / `validate`, offline `terraform plan`, and the release tag |
 | `.github/workflows/secret-scanning.yml` | betterleaks plus the strict Cloudflare token-prefix guard. Called from `ci.yml` so the tag depends on it |
 | `.github/scripts/next-version.sh` | Works out the next SemVer tag |
 | `.betterleaks.toml` | Scanner rules, matching upstream |
+| `.tflint.hcl` | TFLint rules for a module: the `recommended` preset plus documented and typed variables and outputs |
 
 The checks run on every pull request and every push to `main`. When all of them pass on a push to `main`, the commit is tagged.
 
@@ -481,7 +506,7 @@ Save current settings to a new configuration file:
 | :--- | :--- | :--- | :--- |
 | `-SourceRoot` | String | `..\CloudflareLandingZone` beside this repository | Path to root CloudflareLandingZone directory. |
 | `-UseUpstreamSource` | Switch | `false` | Cuts the release from a fresh clone of the upstream GitHub repository. |
-| `-UpstreamRepoUrl` | String | `https://github.com/itsharryshelton/CloudflareLandingZone.git` | Upstream repository cloned when `-UseUpstreamSource` is set. |
+| `-UpstreamRepoUrl` | String | `https://github.com/CloudflareLandingZone/cflz-management.git` | Upstream repository cloned when `-UseUpstreamSource` is set. |
 | `-UpstreamRef` | String | `main` | Branch or tag to clone from upstream. |
 | `-TargetOwner` | String | (Authenticated User) | GitHub Organisation or Username owning the repositories. |
 | `-GitHubToken` | String / SecureString | (Env / CLI / Prompt) | GitHub Personal Access Token with `repo` scope. |
