@@ -95,9 +95,14 @@
     Re-releases the orchestration repository even though it has already been seeded.
     Alias: -ForceManagementUpdate.
     By default an existing orchestration repository is skipped, because a release wipes and
-    re-copies the working tree, which would revert operator edits under 'accounts/**' and
-    delete any account file added there that does not exist upstream. Module repositories
-    are unaffected: they carry no per-tenant content and are always re-synchronised.
+    re-copies the working tree, which would revert operator edits under 'accounts/**' (account
+    folders and their environment folders) and delete any account file added there that does
+    not exist upstream. A forced update replaces the tree with upstream's example accounts and
+    their prod / dev / test folders. On a repository seeded before upstream split accounts into
+    environment folders, that brings in the new layout too: workload tfvars sit under an
+    environment folder, whose state key (<account>/<env>/<layer>.tfstate) differs from the
+    account folder's. Module repositories are unaffected: they carry no per-tenant content and
+    are always re-synchronised.
 .PARAMETER AllowForcePush
     Permits overwriting remote history when a target repository already carries unrelated commits.
     Without this switch such a repository is reported as failed rather than being overwritten.
@@ -715,7 +720,11 @@ foreach ($planItem in $releasePlan) {
             continue
         }
 
-        if ($existingRepo.Exists) {
+        if ($releaseAction.Action -eq "Update" -and $planItem.ComponentType -ne "Module") {
+            # Only reached past the seed-once policy, by -ForceDeploymentUpdate or SeedDeploymentOnce = false.
+            Write-ReleaseWarning $releaseAction.Reason
+        }
+        elseif ($existingRepo.Exists) {
             Write-ReleaseInfo "Repository already exists on GitHub; the release will be applied as an update."
         }
         else {
@@ -962,16 +971,20 @@ if ($CleanStaging -and (Test-Path -Path $stagingRoot)) {
 # 8. Final Summary
 if ($orchestrationType -eq "Management" -and @($results | Where-Object { $_.ComponentType -eq "Management" -and $_.Status -eq "Completed" }).Count -gt 0) {
     Write-SectionHeader -Title "Management Repository: Next Steps"
-    if ($config.RewriteModuleSources -and $config.ModuleSourceStyle -eq "registry") {
-        Write-ReleaseInfo "1. Set TF_BACKEND_BUCKET, TF_BACKEND_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY. Modules come from the Terraform Registry, so no modules-reader GitHub App is needed."
-        Write-ReleaseInfo "2. Run .github/scripts/bootstrap-account-tokens.sh and bootstrap-environments.sh, then complete AGENTS.md."
-        Write-ReleaseInfo "See .github/workflows/README.md and VARIABLES_AND_SECRETS.md there."
+    # A source with no 'modules/' (cflz-management) already sources every module from the
+    # Registry, so the modules-reader App is only needed when this run repointed the layers
+    # at module repositories.
+    $moduleSourceKind = if (@($discovery.Modules).Count -eq 0 -or ($config.RewriteModuleSources -and $config.ModuleSourceStyle -eq "registry")) {
+        "Registry"
+    }
+    elseif ($config.RewriteModuleSources) {
+        "PrivateRepositories"
     }
     else {
-        Write-ReleaseInfo "1. Create the modules-reader GitHub App and install it on every module repository listed above."
-        Write-ReleaseInfo "2. Set MODULES_APP_ID, MODULES_APP_PRIVATE_KEY, TF_BACKEND_BUCKET, TF_BACKEND_ENDPOINT, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY."
-        Write-ReleaseInfo "3. Run .github/scripts/bootstrap-account-tokens.sh and bootstrap-environments.sh, then complete AGENTS.md."
-        Write-ReleaseInfo "Until then the management repository's CI fails at 'modules-auth'. See .github/workflows/README.md and VARIABLES_AND_SECRETS.md there."
+        "Unchanged"
+    }
+    foreach ($line in (Get-ManagementNextStep -ModuleSource $moduleSourceKind)) {
+        Write-ReleaseInfo $line
     }
 }
 

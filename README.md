@@ -12,7 +12,7 @@ The Cloudflare Landing Zone is no longer one monorepo. Its parts live in the [Cl
 
 | Repository | Holds |
 |---|---|
-| [`cflz-management`](https://github.com/CloudflareLandingZone/cflz-management) | The template management repository: layers, example accounts, pipelines. The default `-UpstreamRepoUrl`. |
+| [`cflz-management`](https://github.com/CloudflareLandingZone/cflz-management) | The template management repository: layers, example accounts split into platform and environment folders, pipelines. The default `-UpstreamRepoUrl`. |
 | `terraform-cloudflare-lz-<module>` | One repository per module, published on the [Terraform Registry](https://registry.terraform.io/namespaces/CloudflareLandingZone) and developed there |
 | [`terraform-cloudflare-lz-template`](https://github.com/CloudflareLandingZone/terraform-cloudflare-lz-template) | The starting point and authoring guide for a new module |
 
@@ -37,9 +37,9 @@ GitHub's **Use this template** on `cflz-management` does the same by hand. The m
 - Automatically creates private GitHub repositories under any specified GitHub Organisation or User account via the GitHub REST API.
 - Upstream Sourcing with `-UseUpstreamSource`, the release is cut from a fresh clone of `https://github.com/CloudflareLandingZone/cflz-management` by default, or any `-UpstreamRepoUrl` (blobless, so the history is there to [carry version keywords](#version-keywords) but file contents are fetched for the checked-out tree only)
 - Module repositories are ready for the Terraform Registry: each gets the upstream `LICENSE` and `NOTICE`, a generated `README.md` and a descriptive repository description. See [Publishing to the Terraform Registry](#publishing-to-the-terraform-registry).
-- The management repository ships with the upstream pipelines and keeps `deployment/` at the path they expect, and its layers are repointed at the published module repositories, pinned to a tag. See [Management Repository](#management-repository).
+- The management repository ships with the upstream pipelines and keeps `deployment/` at the path they expect. From a source that still carries `modules/`, its layers are repointed at the published module repositories, pinned to a tag. See [Management Repository](#management-repository).
 - A release cut from a local checkout publishes Git-tracked files only, so untracked local files (agent settings, scratch notes, an operator's `local.auto.tfvars`) never reach a published repository.
-- The monorepo `.gitignore` negates paths such as `deployment/accounts/*/*.tfvars`. Those negations stop matching once `deployment` becomes its own repository root in the flat layout, so the policy is restated relative to each published repository root. Without this, the blanket `*.tfvars` deny would silently withhold every account configuration file from the release.
+- The upstream `.gitignore` denies every `*.tfvars`, then un-ignores `deployment/accounts/*/*.tfvars` (account folders) and `deployment/accounts/*/*/*.tfvars` (their environment folders). The management repository keeps that file as it is. In the flat layout `deployment` becomes the repository root and those negations stop matching, so the policy is restated relative to that root, as `accounts/*/*.tfvars` and `accounts/*/*/*.tfvars`. Without this, the blanket `*.tfvars` deny would stop operators committing any account or environment configuration file in the published repository.
 - Where a target repository already exists, its branch tip is fetched and the release is applied as an ordinary fast-forward commit on top of existing history. Nothing is force-pushed unless `-AllowForcePush` is passed explicitly. Deletions at source propagate to the release; unchanged components are reported as `Unchanged` and produce no commit.
 - Supports an interactive step-by-step wizard, fully automated CLI / CI parameterised execution, and JSON configuration files.
 - Inspect planned repository names, targets, and visibility using the `-WhatIf` / `-DryRun` switch without modifying GitHub.
@@ -100,10 +100,13 @@ Upstream, the pipelines live at the repository root - `.github/workflows`, `.git
 
 ```text
 cflz-management/
-├── .github/            ci, plan, apply, state-forget, state-unlock, scripts, modules-auth
+├── .github/                ci, plan, apply, drift, state-forget, state-unlock, scripts, modules-auth
 ├── deployment/
-│   ├── accounts/       per-account .tfvars - where operators work
-│   └── layers/         one root module per product, sourcing the module repositories
+│   ├── accounts/           .tfvars - where operators work
+│   │   └── <account>/      platform: account.tfvars, gateway, zerotrust, wan, lists ...
+│   │       ├── prod/       environment: zones, dns, waf, workers ...
+│   │       └── dev/
+│   └── layers/             one root module per product, each sourcing its modules at a pinned version
 ├── docs/
 ├── .tflint.hcl  .betterleaks.toml  .gitignore
 ├── AGENTS.md  CLAUDE.md  README.md  CONTRIBUTING.md  VARIABLES_AND_SECRETS.md
@@ -112,12 +115,28 @@ cflz-management/
 
 The source's own `.gitignore`, `AGENTS.md` and `CLAUDE.md` are already written for this layout, so they are published as they are.
 
+### Account folders and environments
+
+Since [cflz-management#4](https://github.com/CloudflareLandingZone/cflz-management/pull/4), each account has two levels. The release manager publishes the tree as the source has it and changes nothing in it; this summary is here so the setup steps below make sense. The full reference is "Platform and environments" in the upstream `deployment/README.md`.
+
+| | Platform | Environment |
+| :--- | :--- | :--- |
+| Folder | `deployment/accounts/<account>/` | `deployment/accounts/<account>/<env>/`, any name (`prod`, `dev`, `test`) |
+| Holds | What the account has one of: `account.tfvars`, Gateway, Zero Trust, WAN, shared lists | Workloads: zones, DNS, WAF, Workers and the like |
+| State key | `<account>/<layer>.tfstate` | `<account>/<env>/<layer>.tfstate` |
+| GitHub Environments | `<account>-plan`, `<account>-<layer>-apply` | `<account>-<env>-plan`, `<account>-<env>-<layer>-apply` |
+
+- A layer runs in a folder only if that folder holds its `<layer>.tfvars`. An environment folder inherits `account.tfvars` and nothing else.
+- A layer's `scope.tf` limits where it can run: `"platform"` means the account folder only, `"single"` (`bulk_redirects`) one folder per account.
+- State sits in one shared bucket, `TF_BACKEND_BUCKET`, or in a bucket per account folder and environment folder, `<TF_BACKEND_BUCKET_PREFIX>-<account>-<scope>`. Set exactly one of the two. Upstream recommends the prefix for any account with more than one scope, because each scope then has its own R2 keys.
+- Moving a `.tfvars` file between folders changes its state key, and the pipeline does not move state. See [Repositories seeded before environment folders](#repositories-seeded-before-environment-folders).
+
 ### Module sources are repointed and pinned
 
-Upstream, a layer sources its modules from `../../../modules/<module>` or from a placeholder, `git::https://github.com/Your-Org/cloudflare-platform-modules//<module>`. Neither resolves once the management repository stands on its own, so each active `source` line is rewritten to the module's published repository:
+This applies to a source that still carries `modules/`; `cflz-management` layers already name Registry modules and are left as they are. In such a source, a layer sources its modules from `../../../modules/<module>` or from a placeholder, `git::https://github.com/Your-Org/cloudflare-platform-modules//<module>`. Neither resolves once the management repository stands on its own, so each active `source` line is rewritten to the module's published repository:
 
 ```hcl
-# upstream
+# source with modules/
 source = "../../../modules/zone_base"
 # management repository
 source = "git::https://github.com/<owner>/terraform-cloudflare-lz-zone-base.git?ref=v1.0.0"
@@ -129,18 +148,18 @@ source = "git::https://github.com/<owner>/terraform-cloudflare-lz-zone-base.git?
 - **Taking a module update later.** The management repository is [seeded once](#the-management-repository-is-seeded-once), so its pins are never moved by a re-release. Bump a layer's `?ref=` by hand when you decide to take a module version.
 - `-SkipSourceRewrite`, or `"RewriteModuleSources": false`, publishes the upstream sources unchanged.
 
-`tf-matrix.sh` recognises a layer that creates zones by grepping for `/zone_base"` in its sources, which neither a per-module repository URL nor a [Registry address](#sourcing-modules-from-the-terraform-registry) contains. Apply ordering is unaffected - `zones` still lands in tier 2, as the `ci.yml` self-test asserts - but the guard that stops `zones` declaring itself into tier 3 in a `tier.tf` no longer fires.
+`tf-matrix.sh` recognises the layer that creates zones by its `zone_base` source. The current `cflz-management` copy matches a `/zone_base` path, and a per-module repository URL or [Registry address](#sourcing-modules-from-the-terraform-registry) containing `lz-zone-base`, so both rewritten forms are recognised with the default `-ModuleRepoPattern`. An older copy, such as the archived monorepo's, matches only `/zone_base"`. Apply ordering is unaffected either way - `zones` still lands in tier 2 - but with an older copy, or a `-ModuleRepoPattern` that drops `lz-`, the guard that stops `zones` declaring itself into tier 3 in a `tier.tf` no longer fires.
 
 ### modules-auth is pointed at the module repositories
 
-Upstream, `.github/actions/modules-auth` mints a GitHub App token for one repository, `cloudflare-platform-modules`. Its `repository` default is rewritten to the comma-separated list of module repositories the layers actually source (not `_TEMPLATE`), so no workflow call site needs editing. The App must be **installed on each of those repositories**.
+In a source that still carries `modules/`, `.github/actions/modules-auth` mints a GitHub App token for one repository, `cloudflare-platform-modules`. Its `repository` default is rewritten to the comma-separated list of module repositories the layers actually source (not `_TEMPLATE`), so no workflow call site needs editing. The App must be **installed on each of those repositories**.
 
 ### Sourcing modules from the Terraform Registry
 
 Upstream publishes every module publicly on the Terraform Registry under the `CloudflareLandingZone` namespace. `-ModuleSourceStyle registry` points the management repository's layers there instead of at private module repositories:
 
 ```hcl
-# upstream
+# source with modules/
 source = "../../../modules/zone_base"
 # management repository, -ModuleSourceStyle registry
 source  = "CloudflareLandingZone/lz-zone-base/cloudflare"
@@ -172,15 +191,18 @@ version = "1.4.0"
 
 ### After the first release
 
-With the default `git` source style, the management repository's `ci.yml` runs on its first push and fails at `modules-auth` until the repository is configured. Follow `.github/workflows/README.md` and `VARIABLES_AND_SECRETS.md` in the published repository:
+The management repository's `ci.yml` and `secret-scanning.yml` run on its first push. Plan and apply are manual, and the nightly drift detection skips itself until a state bucket variable is set, so nothing reaches Cloudflare until the repository is configured. Replace the example accounts with the customer's, then follow `VARIABLES_AND_SECRETS.md` and `.github/workflows/README.md` in the published repository. In short, in upstream's order:
 
-1. Create the modules-reader GitHub App (*Contents: Read-only*) and install it on every module repository. Skip this and the two `MODULES_APP_*` settings with `-ModuleSourceStyle registry`.
-2. Set `MODULES_APP_ID`, `MODULES_APP_PRIVATE_KEY`, `TF_BACKEND_BUCKET`, `TF_BACKEND_ENDPOINT`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`.
-3. Run `.github/scripts/bootstrap-account-tokens.sh` and `bootstrap-environments.sh`, and complete the placeholders in `AGENTS.md`.
+1. **Modules-reader GitHub App, only for private module repositories.** From `cflz-management`, or with `-ModuleSourceStyle registry`, the layers source the public Terraform Registry and `modules-auth` skips itself: skip this step. Where the layers were repointed at module repositories this tool published, create the App (*Contents: Read-only*), install it on every one of them, and set `MODULES_APP_ID` and `MODULES_APP_PRIVATE_KEY`. Until then CI fails at `modules-auth`.
+2. **Plan environments, by hand:** `<account>-plan` for each account folder and `<account>-<env>-plan` for each environment folder.
+3. **Apply environments:** run `.github/scripts/bootstrap-environments.sh`. It creates `<account>-<layer>-apply` or `<account>-<env>-<layer>-apply` for every `<layer>.tfvars` in the tree, and `<account>-tags-apply`. Run it once per scope with `ONLY_SCOPE` to give environments different reviewers.
+4. **Cloudflare tokens:** run `.github/scripts/bootstrap-account-tokens.sh` once for the platform set and once per environment with `TOKEN_ENVIRONMENT=<env>`, and set each token as `CLOUDFLARE_API_TOKEN` in its environment. Layer secrets (`TF_VAR_*`) go in the plan environment of the scope the layer runs in.
+5. **State backend:** set `TF_BACKEND_ENDPOINT` and `TF_BACKEND_BUCKET_PREFIX`, then run `.github/scripts/bootstrap-state-backend.sh`. It creates a bucket and an R2 key pair per scope and sets the keys as secrets in that scope's environments. Only for an account tree with a single scope, set `TF_BACKEND_BUCKET` and the repository secrets `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` instead. Never set both bucket variables.
+6. Complete the placeholders in `AGENTS.md`.
 
 ### The flat layout
 
-`-DeploymentLayout Flat` (or `"DeploymentLayout": "Flat"`) restores the previous behaviour: only `deployment/` is published, as its own repository root, named by `-DeploymentRepoName`. It carries no pipelines - the upstream workflows address `deployment/layers/*` and cannot run against `layers/*` - so it suits operators who bring their own. Its layer sources are repointed in the same way.
+`-DeploymentLayout Flat` (or `"DeploymentLayout": "Flat"`) restores the previous behaviour: only `deployment/` is published, as its own repository root, named by `-DeploymentRepoName`. It carries no pipelines - the upstream workflows address `deployment/layers/*` and cannot run against `layers/*` - so it suits operators who bring their own. Its layer sources are repointed in the same way. The account tree keeps its environment folders, so pipelines you bring need to follow the [folder model](#account-folders-and-environments): run a layer only where its `<layer>.tfvars` is, honour each layer's `scope.tf`, and keep state per folder. Upstream's `tf-matrix.sh`, `layer-scope.sh` and `tf-state-bucket.sh` show how.
 
 ---
 
@@ -334,7 +356,7 @@ The last two matter. A published module repository is a mirror, not a working co
 
 ### The management repository is seeded once
 
-`deployment/accounts/**` is exactly where an operator enters real account identifiers and zones after the repository is handed over, and the layers' module pins are theirs to bump. Applying mirror semantics there would revert those edits and delete any account file added that does not exist upstream.
+`deployment/accounts/**`, account folders and environment folders alike, is exactly where an operator enters real account identifiers and zones after the repository is handed over, and the layers' module pins are theirs to bump. Applying mirror semantics there would revert those edits and delete any account file added that does not exist upstream.
 
 So by default the management repository (or, in the flat layout, the deployment repository) is published **once**. On any subsequent run, if it already exists and carries commits, it is skipped before anything is fetched, staged, or pushed:
 
@@ -346,7 +368,7 @@ management | cflz-management | Skipped
 
 A repository that exists but carries no commits — creation succeeded, first push failed — is still treated as unseeded, so a retry completes the initial release.
 
-To deliberately re-release it, overwriting operator changes and re-pinning every module to its latest tag:
+To deliberately re-release it, overwriting operator changes with the source as it stands - the source's example accounts included, and, from a source with `modules/`, every module re-pinned to its latest tag:
 
 ```powershell
 .\Invoke-CloudflareLandingZoneRelease.ps1 -TargetOwner "YourOrgOrUsername" -OnlyManagement -ForceManagementUpdate
@@ -355,6 +377,23 @@ To deliberately re-release it, overwriting operator changes and re-pinning every
 `-OnlyManagement` and `-ForceManagementUpdate` are aliases of `-OnlyDeployment` and `-ForceDeploymentUpdate`; both spellings work for either layout.
 
 Set `"SeedDeploymentOnce": false` in a configuration file to make the management repository behave as a strict mirror like the modules.
+
+### Repositories seeded before environment folders
+
+[cflz-management#4](https://github.com/CloudflareLandingZone/cflz-management/pull/4) moved upstream to [platform and environment folders](#account-folders-and-environments). A management repository seeded before it keeps the flat account layout and the old pipelines, and this tool will not upgrade it:
+
+- Re-running skips it, because it has already been seeded.
+- `-ForceManagementUpdate` is not a migration path. It replaces the customer's account tree with upstream's example accounts, deletes the account files upstream does not have, and leaves the customer's existing state with nothing planning it.
+
+Upgrade it in the customer's repository instead, by a reviewed pull request that takes upstream's changes outside `deployment/accounts/` - `.github/`, `deployment/layers/`, `.gitignore` (which now un-ignores environment-folder `.tfvars`) and the docs - and merges the new bullets into the customer's completed `AGENTS.md`. Upstream's own guides cover the rest:
+
+- **Before upgrading**, give every layer that has state a `<layer>.tfvars` in its folder. A layer now runs only where that file exists, and one that stops running leaves its resources unmanaged. See the "Breaking change for existing accounts" note in upstream's `deployment/README.md`.
+- An account with no environment folders keeps its state keys, so nothing has to move on upgrade.
+- **Moving a layer into an environment** changes its state key. Copy the state by hand from `<account>/<layer>.tfstate` to `<account>/<env>/<layer>.tfstate` before the first plan, and create that environment's plan and apply environments and tokens with `bootstrap-environments.sh` and `bootstrap-account-tokens.sh`. Follow "Moving a layer into an environment" in upstream's `deployment/README.md`.
+- Set exactly one of `TF_BACKEND_BUCKET` or `TF_BACKEND_BUCKET_PREFIX`. An existing `TF_BACKEND_BUCKET` keeps working. To move to a bucket per scope, follow "Moving to a state bucket per scope" in upstream's `.github/workflows/README.md`.
+- The plan, apply and drift workflows gained an `environment` input, and environment folders use new GitHub Environment names, so saved dispatches and external automation that call them need updating.
+
+Take a backup of every state object first. State holds secrets in plain text, so treat the backup as one.
 
 ---
 
@@ -527,7 +566,7 @@ Save current settings to a new configuration file:
 | `-ModuleSourceStyle` | String | `git` | `git` sources modules from the repositories this tool publishes; `registry` from the public Terraform Registry. See [Sourcing modules from the Terraform Registry](#sourcing-modules-from-the-terraform-registry). |
 | `-ModuleRegistryNamespace` | String | `CloudflareLandingZone` | Registry namespace for `-ModuleSourceStyle registry`. |
 | `-ModuleBump` | String | `Auto` | `Auto` carries the highest `#major` / `#minor` / `#patch` from the upstream commits since each module's previous release. `patch`, `minor` or `major` forces that bump. See [How a release carries upstream keywords](#how-a-release-carries-upstream-keywords). |
-| `-ForceDeploymentUpdate` / `-ForceManagementUpdate` | Switch | `false` | Re-releases an already-seeded management (or flat deployment) repository, overwriting operator edits under `accounts/**`. |
+| `-ForceDeploymentUpdate` / `-ForceManagementUpdate` | Switch | `false` | Re-releases an already-seeded management (or flat deployment) repository, overwriting operator edits under `accounts/**` with the source's example accounts. Not a migration path: see [Repositories seeded before environment folders](#repositories-seeded-before-environment-folders). |
 | `-AllowPublicDeployment` | Switch | `false` | Permits a `-Visibility public` run to include the management (or flat deployment) repository. Without it such a run is refused before anything is created. |
 | `-AllowForcePush` | Switch | `false` | Permits overwriting remote history. Without it, a target repository carrying unrelated commits is reported as failed rather than overwritten. |
 | `-SkipModuleCI` | Switch | `false` | Publishes module repositories without the CI scaffold. See [Module CI and Versioning](#module-ci-and-versioning). |
@@ -549,8 +588,8 @@ Read this before running the tool against a real GitHub account.
 - **`-SaveConfig` never persists secrets.** Only non-sensitive settings are exported.
 - **Repositories are created as private by default.** Passing `-Visibility public` publishes the Terraform tree, including the `deployment/accounts/**` variable files that carry Cloudflare account identifiers and domain names, to the open internet. Treat that as a deliberate disclosure decision, not a formatting choice. A public run that includes the management repository is refused unless `-AllowPublicDeployment` is passed; to publish modules alone, use `-OnlyModules`. Visibility is applied only when a repository is created, so an existing repository keeps its visibility whatever this run says.
 - **What is excluded from a release:** `.terraform/` provider and module caches, `*.tfstate` files, saved plans and crash logs are never copied. Terraform state in particular can contain secrets in plain text. When the source is a Git work tree, anything Git does not track is excluded as well, because the publish step stages with `git add --force` and the source `.gitignore` alone cannot keep a local file out.
-- **What is included:** every tracked file under the component directory - for the management repository, the whole source root except `modules/` - including `deployment/accounts/**/*.tfvars`. Those files hold account identifiers and domains. This is intentional, matching the upstream policy for a private repository with RBAC, but review the contents before releasing to a new owner.
-- **The management repository's pipelines run on its first push.** `ci.yml` and `secret-scanning.yml` trigger on push to `main`; neither holds a Cloudflare credential, and `terraform-plan.yml` / `terraform-apply.yml` are manual only, so publishing it changes nothing at Cloudflare.
+- **What is included:** every tracked file under the component directory - for the management repository, the whole source root except `modules/` - including `deployment/accounts/**/*.tfvars`, environment folders too. Those files hold account identifiers and domains. This is intentional, matching the upstream policy for a private repository with RBAC, but review the contents before releasing to a new owner.
+- **The management repository's pipelines run on its first push.** `ci.yml` and `secret-scanning.yml` trigger on push to `main`; neither holds a Cloudflare credential, though a green `ci.yml` run pushes a version tag to the repository. `terraform-plan.yml` / `terraform-apply.yml` are manual only, and the scheduled `drift-detection.yml` skips itself until a state bucket variable is set, so publishing it changes nothing at Cloudflare.
 - **Review before first use against production.** Run with `-WhatIf` first and confirm the target owner, repository names and visibility.
 
 ---
