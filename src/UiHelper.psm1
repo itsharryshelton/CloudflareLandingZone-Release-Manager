@@ -178,6 +178,52 @@ function Request-UserConfirmation {
     return ($response.Trim().ToLower() -in @("y", "yes"))
 }
 
+function Get-ManagementNextStep {
+    <#
+    .SYNOPSIS
+        Returns the lines printed after a management repository release: what the operator sets up before the pipelines can run.
+    .DESCRIPTION
+        Follows upstream's setup order (deployment/README.md, "Adding an environment to an account"):
+        an account folder is the platform scope and each folder inside it (prod, dev, ...) an
+        environment, each with its own plan environment, apply environments, tokens and state.
+        bootstrap-state-backend.sh only sets secrets in environments that already exist, so it
+        comes after the environments are created.
+
+        -ModuleSource says where the layers' modules come from after this release:
+          Registry             the public Terraform Registry; modules-auth skips itself.
+          PrivateRepositories  module repositories read through the modules-reader GitHub App.
+          Unchanged            left as the source wrote them, so not resolvable as published.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateSet("Registry", "PrivateRepositories", "Unchanged")]
+        [string]$ModuleSource
+    )
+
+    $steps = [System.Collections.Generic.List[string]]::new()
+    if ($ModuleSource -eq "PrivateRepositories") {
+        $steps.Add("Create the modules-reader GitHub App, install it on every module repository listed above, and set MODULES_APP_ID and MODULES_APP_PRIVATE_KEY.")
+    }
+    $steps.Add("Create the plan environments by hand: <account>-plan for each account folder under deployment/accounts/, and <account>-<env>-plan for each environment folder inside it (prod, dev, ...).")
+    $steps.Add("Run .github/scripts/bootstrap-environments.sh. It creates <account>-<layer>-apply and <account>-<env>-<layer>-apply for every <layer>.tfvars, and <account>-tags-apply.")
+    $steps.Add("Run .github/scripts/bootstrap-account-tokens.sh, and again with TOKEN_ENVIRONMENT=<env> for each environment folder, and set each CLOUDFLARE_API_TOKEN in its own environment.")
+    $steps.Add("Set TF_BACKEND_ENDPOINT and exactly one of TF_BACKEND_BUCKET_PREFIX (recommended: a state bucket per scope; then run .github/scripts/bootstrap-state-backend.sh, which creates the buckets and sets each scope's R2 keys in its environments) or TF_BACKEND_BUCKET (one shared bucket; set R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY as repository secrets). Then complete AGENTS.md.")
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $steps.Count; $i++) {
+        $lines.Add("$($i + 1). $($steps[$i])")
+    }
+
+    $lines.Add($(switch ($ModuleSource) {
+                "Registry" { "Modules come from the Terraform Registry, so no modules-reader GitHub App is needed. See VARIABLES_AND_SECRETS.md and .github/workflows/README.md there." }
+                "PrivateRepositories" { "Until step 1 is done the management repository's CI fails at 'modules-auth'. See VARIABLES_AND_SECRETS.md and .github/workflows/README.md there." }
+                "Unchanged" { "The layers' module sources were left as the source wrote them; repoint them before the first plan. See VARIABLES_AND_SECRETS.md and .github/workflows/README.md there." }
+            }))
+
+    return $lines.ToArray()
+}
+
 Export-ModuleMember -Function @(
     "Write-ReleaseHeader",
     "Write-SectionHeader",
@@ -188,5 +234,6 @@ Export-ModuleMember -Function @(
     "Write-ReleaseStep",
     "Request-UserText",
     "Request-UserChoice",
-    "Request-UserConfirmation"
+    "Request-UserConfirmation",
+    "Get-ManagementNextStep"
 )

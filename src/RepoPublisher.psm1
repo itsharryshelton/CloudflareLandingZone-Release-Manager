@@ -11,10 +11,16 @@ function Get-ComponentGitIgnoreContent {
     .SYNOPSIS
         Produces a .gitignore whose paths are correct relative to the published repository root.
     .DESCRIPTION
-        The upstream monorepo .gitignore negates paths such as 'deployment/accounts/*/*.tfvars'.
-        Once 'deployment' becomes the root of its own repository those negations no longer match,
-        so the blanket '*.tfvars' deny would silently withhold every account configuration file
-        from the release. This function restates the policy relative to each repository root.
+        The upstream .gitignore negates 'deployment/accounts/*/*.tfvars' (an account folder, the
+        platform scope) and 'deployment/accounts/*/*/*.tfvars' (its environment folders: prod,
+        dev, test, ...). Once 'deployment' becomes the root of its own repository those negations
+        no longer match, so the blanket '*.tfvars' deny would make every account and environment
+        configuration file uncommittable. This function restates the policy relative to each
+        repository root. The release itself stages with 'git add --force', so this decides what
+        the operator can commit afterwards, not what is published.
+
+        The Management variant is only written when the source root carries no .gitignore of
+        its own; a source that has one (cflz-management does) ships it unchanged.
     #>
     [CmdletBinding()]
     param (
@@ -58,24 +64,28 @@ tfplan.json
 
 # Exceptions. The management repository keeps the upstream layout, so 'deployment/'
 # is still a directory under the repository root and the upstream paths apply as-is.
-# Layer defaults are customer-agnostic. Account trees carry account identifiers and
-# domains, which are configuration rather than secrets, and this repository is private
-# with RBAC. API tokens and R2 keys are never present: they arrive at runtime as
-# CLOUDFLARE_API_TOKEN / AWS_* environment variables.
+# Layer defaults are customer-agnostic. Account trees, environment folders included,
+# carry account identifiers and domains, which are configuration rather than secrets,
+# and this repository is private with RBAC. API tokens and R2 keys are never present:
+# they arrive at runtime as CLOUDFLARE_API_TOKEN / AWS_* environment variables.
 !deployment/layers/*/defaults.auto.tfvars
 !deployment/accounts/*/*.tfvars
+# One level deeper: an account's environment folders (prod, dev, test, ...).
+!deployment/accounts/*/*/*.tfvars
 "@
     }
     elseif ($ComponentType -eq "Deployment") {
         @"
 
 # Exceptions, expressed relative to the root of THIS repository (the deployment tree).
-# Layer defaults are customer-agnostic. Account trees carry account identifiers and
-# domains, which are configuration rather than secrets, and this repository is private
-# with RBAC. API tokens and R2 keys are never present: they arrive at runtime as
-# CLOUDFLARE_API_TOKEN / AWS_* environment variables.
+# Layer defaults are customer-agnostic. Account trees, environment folders included,
+# carry account identifiers and domains, which are configuration rather than secrets,
+# and this repository is private with RBAC. API tokens and R2 keys are never present:
+# they arrive at runtime as CLOUDFLARE_API_TOKEN / AWS_* environment variables.
 !layers/*/defaults.auto.tfvars
 !accounts/*/*.tfvars
+# One level deeper: an account's environment folders (prod, dev, test, ...).
+!accounts/*/*/*.tfvars
 "@
     }
     else {
@@ -610,12 +620,17 @@ function Get-ComponentReleaseAction {
         Module repositories are strict mirrors of the source: they carry no per-tenant content,
         so re-running always re-synchronises them.
 
-        The deployment repository is different. Its 'accounts/**' tree is exactly where an
-        operator enters real account identifiers and zones after the repository is handed over.
-        Because a release wipes the working tree and re-copies from source, a re-run would revert
-        those edits and delete any file the operator added that does not exist upstream. Under the
-        default seed-once policy the deployment repository is therefore published exactly once and
-        skipped on every subsequent run, unless an update is explicitly requested.
+        The deployment repository is different. Its 'accounts/**' tree - each account folder and
+        the environment folders inside it - is exactly where an operator enters real account
+        identifiers and zones after the repository is handed over. Because a release wipes the
+        working tree and re-copies from source, a re-run would revert those edits and delete any
+        file the operator added that does not exist upstream. Under the default seed-once policy
+        the deployment repository is therefore published exactly once and skipped on every
+        subsequent run, unless an update is explicitly requested.
+
+        A forced update of an already-seeded orchestration repository says so in its Reason,
+        which the caller shows as a warning: the operator's account tree is replaced with
+        upstream's example accounts and environment folders.
 
         A repository that exists but carries no commits (for example, creation succeeded but the
         first push failed) is still treated as unseeded, so a retry completes the initial release.
@@ -651,6 +666,14 @@ function Get-ComponentReleaseAction {
         return [PSCustomObject]@{
             Action = "Skip"
             Reason = "$ComponentType repository has already been seeded. Operator edits under 'accounts/**' would be reverted by a re-release, so it is skipped. Use -ForceDeploymentUpdate to override."
+        }
+    }
+
+    if ($ComponentType -in @("Deployment", "Management")) {
+        # Seeded already, and re-released only because the seed-once policy was overridden.
+        return [PSCustomObject]@{
+            Action = "Update"
+            Reason = "Re-releasing an already-seeded $($ComponentType.ToLowerInvariant()) repository. Its 'accounts/**' tree is replaced with upstream's example accounts and their environment folders: account files the operator edited are reverted and any upstream does not have are deleted. The folder a layer's tfvars sits in sets its state key (<account>/<layer>.tfstate, or <account>/<env>/<layer>.tfstate in an environment folder), so a layer whose tfvars moves folder plans against empty state. Restore the account tree from the previous commit before running Terraform Plan or Apply."
         }
     }
 

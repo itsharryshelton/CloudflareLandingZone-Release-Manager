@@ -13,6 +13,13 @@ BeforeDiscovery {
         Join-Path -Path (Split-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -Parent) -ChildPath "CloudflareLandingZone"
     }
     $script:NoSourceMonorepo = -not (Test-Path -Path (Join-Path -Path $discoveryRoot -ChildPath "modules"))
+
+    # A cflz-management checkout (no modules/, environment folders under each account).
+    # Set CFLZ_MANAGEMENT_ROOT to point elsewhere; the default is the sibling 'cflz-management'.
+    $managementRoot = if ($env:CFLZ_MANAGEMENT_ROOT) { $env:CFLZ_MANAGEMENT_ROOT } else {
+        Join-Path -Path (Split-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -Parent) -ChildPath "cflz-management"
+    }
+    $script:NoManagementSource = -not (Test-Path -Path (Join-Path -Path $managementRoot -ChildPath "deployment\accounts"))
 }
 
 BeforeAll {
@@ -29,6 +36,9 @@ BeforeAll {
 
     $script:SourceMonorepo = if ($env:CFLZ_SOURCE_ROOT) { $env:CFLZ_SOURCE_ROOT } else {
         Join-Path -Path (Split-Path -Path $repoRoot -Parent) -ChildPath "CloudflareLandingZone"
+    }
+    $script:ManagementSource = if ($env:CFLZ_MANAGEMENT_ROOT) { $env:CFLZ_MANAGEMENT_ROOT } else {
+        Join-Path -Path (Split-Path -Path $repoRoot -Parent) -ChildPath "cflz-management"
     }
     $script:ScriptPath = Join-Path -Path $repoRoot -ChildPath "Invoke-CloudflareLandingZoneRelease.ps1"
 
@@ -52,7 +62,7 @@ BeforeAll {
     function New-FixtureMonorepo {
         $root = New-TestWorkspace
 
-        Set-TestFile $root ".gitignore" "*.tfvars`n!deployment/accounts/*/*.tfvars`n**/local.auto.tfvars`n"
+        Set-TestFile $root ".gitignore" "*.tfvars`n!deployment/accounts/*/*.tfvars`n!deployment/accounts/*/*/*.tfvars`n**/local.auto.tfvars`n"
         Set-TestFile $root "AGENTS.md" "upstream agent guidance"
         Set-TestFile $root "CLAUDE.md" "@AGENTS.md"
         Set-TestFile $root "README.md" "upstream readme"
@@ -66,6 +76,8 @@ inputs:
 "@
         Set-TestFile $root "deployment/README.md" "deployment readme"
         Set-TestFile $root "deployment/accounts/account_a/zones.tfvars" "zones = {}"
+        # An environment folder: workload tfvars one level below the account (platform) folder.
+        Set-TestFile $root "deployment/accounts/account_a/prod/dns.tfvars" "dns_records = {}"
         Set-TestFile $root "deployment/layers/zones/terraform.tf" @"
 terraform {
   required_providers {
@@ -467,6 +479,52 @@ Describe "Source Copy and Filter Logic" {
             }
         }
 
+        It "Should keep environment-folder variable files committable, and operator-local ones out, at the <Root> root" -TestCases @(
+            @{ Root = "management"; ComponentType = "Management"; Prefix = "deployment/" }
+            @{ Root = "flat deployment"; ComponentType = "Deployment"; Prefix = "" }
+        ) {
+            param($Root, $ComponentType, $Prefix)
+            $workspace = New-TestWorkspace
+            try {
+                Invoke-GitCommand -WorkingDirectory $workspace -Arguments @("init") | Out-Null
+                Set-Content -Path (Join-Path -Path $workspace -ChildPath ".gitignore") `
+                    -Value (Get-ComponentGitIgnoreContent -ComponentType $ComponentType) -Encoding utf8
+
+                $checkIgnore = { param($path) (Invoke-GitCommand -WorkingDirectory $workspace -Arguments @("check-ignore", "--no-index", "$Prefix$path")).ExitCode }
+
+                # 'git check-ignore' exits 1 when a path is NOT ignored.
+                & $checkIgnore "accounts/account_a/gateway.tfvars" | Should -Be 1 -Because "platform tfvars sit in the account folder"
+                & $checkIgnore "accounts/account_a/prod/zones.tfvars" | Should -Be 1 -Because "workload tfvars sit in an environment folder"
+                & $checkIgnore "accounts/account_b/staging/waf.tfvars" | Should -Be 1 -Because "an environment folder may have any name"
+
+                # The operator-local denies are re-stated after the negations, so neither level reaches them.
+                & $checkIgnore "accounts/account_a/prod/local.auto.tfvars" | Should -Be 0
+                & $checkIgnore "accounts/account_a/prod/terraform.tfvars" | Should -Be 0
+                & $checkIgnore "accounts/account_a/prod/zones.local.tfvars" | Should -Be 0
+                & $checkIgnore "accounts/account_a/terraform.tfvars" | Should -Be 0
+                & $checkIgnore "accounts/account_a/prod/zones.auto.tfvars.json" | Should -Be 0
+
+                # Upstream negates two levels only; a third stays denied, as it does upstream.
+                & $checkIgnore "accounts/account_a/prod/extra/zones.tfvars" | Should -Be 0
+            }
+            finally {
+                Remove-Item -Path $workspace -Recurse -Force
+            }
+        }
+
+        It "Should restate every account-tree negation the upstream .gitignore carries" -Skip:$script:NoManagementSource {
+            # Guards against upstream adding a negation the restated policy silently lacks.
+            $upstream = Get-Content -Path (Join-Path $script:ManagementSource ".gitignore")
+            $negations = @($upstream | Where-Object { $_ -match '^!deployment/(accounts|layers)/' })
+            $negations.Count | Should -BeGreaterThan 1
+            $management = Get-ComponentGitIgnoreContent -ComponentType "Management"
+            $flat = Get-ComponentGitIgnoreContent -ComponentType "Deployment"
+            foreach ($line in $negations) {
+                ($management -split "`r?`n") | Should -Contain $line
+                ($flat -split "`r?`n") | Should -Contain ("!" + $line.Substring("!deployment/".Length))
+            }
+        }
+
         It "Should not withhold deployment account variable files from the release" {
             # The monorepo policy negates 'deployment/accounts/*/*.tfvars'. Once 'deployment'
             # becomes its own repository root, that negation no longer matches and the blanket
@@ -618,6 +676,78 @@ Describe "Agent Context Files" {
 }
 
 Describe "Publishing Mechanics" {
+    Context "Environment folders in a published orchestration repository" {
+        It "Should publish environment-folder tfvars and leave them committable in a <Layout> repository" -TestCases @(
+            @{ Layout = "management"; ComponentType = "Management"; Sub = ""; Prefix = "deployment/" }
+            @{ Layout = "flat deployment"; ComponentType = "Deployment"; Sub = "deployment"; Prefix = "" }
+        ) {
+            param($Layout, $ComponentType, $Sub, $Prefix)
+            $fixture = New-FixtureMonorepo
+            $root = New-TestWorkspace
+            try {
+                # A Git work tree source, as a fresh upstream clone is, so the copy is limited to tracked files.
+                Invoke-GitCommand -WorkingDirectory $fixture -Arguments @("init", "-b", "main") | Out-Null
+                Invoke-GitCommand -WorkingDirectory $fixture -Arguments @("config", "user.email", "test@localhost") | Out-Null
+                Invoke-GitCommand -WorkingDirectory $fixture -Arguments @("config", "user.name", "Test") | Out-Null
+                Invoke-GitCommand -WorkingDirectory $fixture -Arguments @("add", "-A") | Out-Null
+                Invoke-GitCommand -WorkingDirectory $fixture -Arguments @("commit", "-m", "fixture") | Out-Null
+                $tracked = (Invoke-GitCommand -WorkingDirectory $fixture -Arguments @("ls-files")).Output -split "`r?`n"
+                $tracked | Should -Contain "deployment/accounts/account_a/prod/dns.tfvars" -Because "the fixture's own .gitignore negates environment folders, as upstream's does"
+
+                $remote = Join-Path $root "remote.git"
+                $staging = Join-Path $root "staging"
+                Invoke-GitCommand -WorkingDirectory $root -Arguments @("init", "--bare", "-b", "main", $remote) | Out-Null
+                Initialize-StagingRepository -StagingPath $staging -RemoteUrl $remote -AuthenticatedUrl $remote -DefaultBranch "main" | Out-Null
+                $source = if ($Sub) { Join-Path $fixture $Sub } else { $fixture }
+                Copy-SourceDataAsIs -SourceDirectory $source -DestinationDirectory $staging -ComponentType $ComponentType -ExcludeTopLevel $(if ($ComponentType -eq "Management") { @("modules") } else { @() }) | Out-Null
+                Publish-LocalRepository -StagingPath $staging -RemoteUrl $remote -AuthenticatedPushUrl $remote -DefaultBranch "main" -CommitMessage "Initial release" | Out-Null
+
+                $tree = (Invoke-GitCommand -WorkingDirectory $remote -Arguments @("ls-tree", "-r", "--name-only", "main")).Output -split "`r?`n"
+                $tree | Should -Contain "$($Prefix)accounts/account_a/zones.tfvars"
+                $tree | Should -Contain "$($Prefix)accounts/account_a/prod/dns.tfvars"
+
+                # What the operator works in afterwards: a clone of the published repository.
+                $clone = Join-Path $root "clone"
+                Invoke-GitCommand -WorkingDirectory $root -Arguments @("clone", $remote, $clone) | Out-Null
+                Set-TestFile $clone "$($Prefix)accounts/account_a/dev/dns.tfvars" "dns_records = {}"
+                Set-TestFile $clone "$($Prefix)accounts/account_a/dev/local.auto.tfvars" "api_token = `"secret`""
+                Invoke-GitCommand -WorkingDirectory $clone -Arguments @("add", "-A") | Out-Null
+                $status = (Invoke-GitCommand -WorkingDirectory $clone -Arguments @("status", "--porcelain")).Output
+                $status | Should -Match ([regex]::Escape("$($Prefix)accounts/account_a/dev/dns.tfvars"))
+                $status | Should -Not -Match "local\.auto\.tfvars"
+            }
+            finally {
+                Remove-Item -Path $fixture, $root -Recurse -Force
+            }
+        }
+
+        It "Should stage the real cflz-management environment folders in a <Layout> release" -Skip:$script:NoManagementSource -TestCases @(
+            @{ Layout = "management"; ComponentType = "Management"; Sub = ""; Prefix = "deployment/" }
+            @{ Layout = "flat deployment"; ComponentType = "Deployment"; Sub = "deployment"; Prefix = "" }
+        ) {
+            param($Layout, $ComponentType, $Sub, $Prefix)
+            $staging = New-TestWorkspace
+            try {
+                $source = if ($Sub) { Join-Path $script:ManagementSource $Sub } else { $script:ManagementSource }
+                Copy-SourceDataAsIs -SourceDirectory $source -DestinationDirectory $staging -ComponentType $ComponentType -ExcludeTopLevel $(if ($ComponentType -eq "Management") { @("modules") } else { @() }) | Out-Null
+
+                $envVars = @(Get-ChildItem -Path (Join-Path $staging "$($Prefix)accounts\account_a\prod") -Filter "*.tfvars" -File)
+                $envVars.Count | Should -BeGreaterThan 0
+                $expected = @((Invoke-GitCommand -WorkingDirectory $script:ManagementSource -Arguments @("ls-files", "--", "deployment/accounts/*.tfvars")).Output -split "`r?`n" | Where-Object { $_ }).Count
+                @(Get-ChildItem -Path (Join-Path $staging "$($Prefix)accounts") -Recurse -Filter "*.tfvars" -File).Count | Should -Be $expected
+
+                Invoke-GitCommand -WorkingDirectory $staging -Arguments @("init") | Out-Null
+                foreach ($file in $envVars) {
+                    (Invoke-GitCommand -WorkingDirectory $staging -Arguments @("check-ignore", "$($Prefix)accounts/account_a/prod/$($file.Name)")).ExitCode |
+                        Should -Be 1 -Because "'$($file.Name)' must stay committable under the published .gitignore"
+                }
+            }
+            finally {
+                Remove-Item -Path $staging -Recurse -Force
+            }
+        }
+    }
+
     Context "Publish-LocalRepository against a local bare remote" {
         BeforeEach {
             $script:testRoot = New-TestWorkspace
@@ -809,6 +939,23 @@ Describe "Re-run Policy" {
                 Should -Be "Update"
             (Get-ComponentReleaseAction -ComponentType "Management" -RepoExists $false -RemoteHasCommits $false).Action |
                 Should -Be "Create"
+        }
+
+        It "Should say what a forced re-release does to the account and environment folders" {
+            foreach ($type in @("Management", "Deployment")) {
+                $forced = Get-ComponentReleaseAction -ComponentType $type -RepoExists $true -RemoteHasCommits $true -ForceDeploymentUpdate $true
+                $forced.Action | Should -Be "Update"
+                $forced.Reason | Should -Match "already-seeded $($type.ToLowerInvariant()) repository"
+                $forced.Reason | Should -Match "environment folders"
+                $forced.Reason | Should -Match ([regex]::Escape("<account>/<env>/<layer>.tfstate"))
+
+                (Get-ComponentReleaseAction -ComponentType $type -RepoExists $true -RemoteHasCommits $true -SeedDeploymentOnce $false).Reason |
+                    Should -Be $forced.Reason
+            }
+
+            # Module repositories carry no account tree, so they get no such warning.
+            (Get-ComponentReleaseAction -ComponentType "Module" -RepoExists $true -RemoteHasCommits $true -ForceDeploymentUpdate $true).Reason |
+                Should -Be "Repository already exists; synchronising source content."
         }
     }
 
@@ -1185,6 +1332,42 @@ runs:
         }
     }
 
+    Context "Against the real cflz-management checkout" {
+        It "Should leave its Registry-sourced layers and modules-auth untouched" -Skip:$script:NoManagementSource {
+            $staged = New-TestWorkspace
+            try {
+                Copy-SourceDataAsIs -SourceDirectory $script:ManagementSource -DestinationDirectory $staged -ComponentType "Management" -ExcludeTopLevel @("modules") | Out-Null
+                $before = @{}
+                foreach ($f in Get-ChildItem -Path (Join-Path $staged "deployment\layers") -Recurse -File -Filter "*.tf") { $before[$f.FullName] = (Get-FileHash $f.FullName).Hash }
+                $authBefore = (Get-FileHash (Join-Path $staged ".github\actions\modules-auth\action.yml")).Hash
+
+                # cflz-management has no modules/, so the run discovers none; name some anyway to
+                # prove a Registry address is never mistaken for an upstream reference.
+                $names = @{ zone_base = "terraform-cloudflare-lz-zone-base"; waf = "terraform-cloudflare-lz-waf"; schema = "terraform-cloudflare-lz-schema" }
+                $refs = @(Find-LayerModuleReference -LayersDirectory (Join-Path $staged "deployment\layers") -KnownModules @($names.Keys))
+                $refs | Should -BeNullOrEmpty
+
+                foreach ($style in @("git", "registry")) {
+                    $result = Set-OrchestrationModuleSource -StagingDirectory $staged -ComponentType "Management" -ModuleRepoNames $names -Owner "acme" `
+                        -ModuleSourceRef "v1.0.0" -SourceStyle $style -RegistryNamespace "CloudflareLandingZone"
+                    @($result.Rewrites).Count | Should -Be 0
+                    $result.ModulesAuth | Should -BeNullOrEmpty
+                }
+
+                foreach ($f in Get-ChildItem -Path (Join-Path $staged "deployment\layers") -Recurse -File -Filter "*.tf") {
+                    (Get-FileHash $f.FullName).Hash | Should -Be $before[$f.FullName] -Because "$($f.FullName) must be published as upstream wrote it"
+                }
+                (Get-FileHash (Join-Path $staged ".github\actions\modules-auth\action.yml")).Hash | Should -Be $authBefore
+
+                # Upstream's modules-auth already defaults to '' and skips itself when empty.
+                (Get-Content -Path (Join-Path $staged ".github\actions\modules-auth\action.yml") -Raw) | Should -Match "inputs\.repository\s*!=\s*''"
+            }
+            finally {
+                Remove-Item -Path $staged -Recurse -Force
+            }
+        }
+    }
+
     Context "Management repository published to a local bare remote" {
         It "Should publish pipelines, deployment/ and repointed sources, and no modules/" {
             $fixture = New-FixtureMonorepo
@@ -1216,6 +1399,49 @@ runs:
             }
             finally {
                 Remove-Item -Path $fixture, $root -Recurse -Force
+            }
+        }
+    }
+}
+
+Describe "Management Next Steps" {
+    Context "Get-ManagementNextStep" {
+        It "Should follow upstream's setup order for a Registry-sourced management repository" {
+            $lines = @(Get-ManagementNextStep -ModuleSource "Registry")
+            $lines.Count | Should -Be 5
+            $lines[0] | Should -Match "^1\. Create the plan environments by hand: <account>-plan .* <account>-<env>-plan"
+            $lines[1] | Should -Match "^2\. Run \.github/scripts/bootstrap-environments\.sh\."
+            $lines[1] | Should -Match ([regex]::Escape("<account>-<env>-<layer>-apply"))
+            $lines[1] | Should -Match ([regex]::Escape("<account>-tags-apply"))
+            $lines[2] | Should -Match "^3\. Run \.github/scripts/bootstrap-account-tokens\.sh, and again with TOKEN_ENVIRONMENT=<env>"
+            $lines[3] | Should -Match "^4\. Set TF_BACKEND_ENDPOINT and exactly one of TF_BACKEND_BUCKET_PREFIX .*bootstrap-state-backend\.sh.* or TF_BACKEND_BUCKET "
+            $lines[4] | Should -Match "no modules-reader GitHub App is needed"
+            ($lines -join "`n") | Should -Not -Match "MODULES_APP_ID"
+        }
+
+        It "Should put the modules-reader App first when the layers read private module repositories" {
+            $lines = @(Get-ManagementNextStep -ModuleSource "PrivateRepositories")
+            $lines.Count | Should -Be 6
+            $lines[0] | Should -Match "^1\. Create the modules-reader GitHub App.*MODULES_APP_ID and MODULES_APP_PRIVATE_KEY"
+            $lines[2] | Should -Match "^3\. Run \.github/scripts/bootstrap-environments\.sh"
+            $lines[-1] | Should -Match "fails at 'modules-auth'"
+        }
+
+        It "Should say the module sources still need repointing when the rewrite was skipped" {
+            (@(Get-ManagementNextStep -ModuleSource "Unchanged"))[-1] | Should -Match "repoint them before the first plan"
+        }
+
+        It "Should name only scripts upstream ships" -Skip:$script:NoManagementSource {
+            $text = (Get-ManagementNextStep -ModuleSource "PrivateRepositories") -join "`n"
+            $scripts = @([regex]::Matches($text, '\.github/scripts/[A-Za-z0-9_.-]+\.sh') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+            $scripts.Count | Should -Be 3
+            foreach ($scriptPath in $scripts) {
+                Test-Path -Path (Join-Path $script:ManagementSource $scriptPath) | Should -Be $true -Because "'$scriptPath' is named in the next steps"
+            }
+            # Every repository variable named is one upstream documents.
+            $documented = Get-Content -Path (Join-Path $script:ManagementSource "VARIABLES_AND_SECRETS.md") -Raw
+            foreach ($name in @([regex]::Matches($text, '\b(?:TF_BACKEND|R2|MODULES_APP)_[A-Z_]+\b') | ForEach-Object { $_.Value } | Sort-Object -Unique)) {
+                $documented | Should -Match ([regex]::Escape("``$name``"))
             }
         }
     }
